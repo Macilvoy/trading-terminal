@@ -1,33 +1,65 @@
-# Architecture
+# Architecture and verification
 
-## Design principles
+## Windows and browser lifecycle
 
-- Windows-first, single machine, local-first. Avoid distributed components, paid infrastructure and mandatory AI calls.
-- Rust owns the feed, normalized market state, simulation, decimal ledger and research.
-- A native executable serves an embedded browser workspace on loopback. No frontend build tooling or CDN is required.
-- The UI polls a bounded snapshot about every 400 ms; the market adapter continues processing independently. HTTP handlers clone bounded snapshots under a short lock and serialize outside it. This is a deliberately small baseline, not a proven low-latency architecture.
-- Distinguish monotonic processing time, local receive time, market snapshot freshness, and exchange/network latency. The local frame metric includes message parse and state update up to assignment; it excludes network time, exchange processing and subsequent response rendering.
-- Market selection uses an incrementing generation. Reconfiguration replaces market data immediately, cancels previous work through a Tokio watch channel, and rejects late-generation updates/orders.
-- Default to Binance public market data on launch; demo is an explicit offline fixture mode. If Binance is unavailable, remain on Binance, show reconnecting/stale status, and disable paper orders. Do not substitute generated prices.
-- For Binance: a REST candle seed, combined public WebSocket subscription for `depth20@100ms`, `trade`, and `kline_<interval>`; fixed symbol/timeframe allowlist, partial depth replacement, stale-book guard, timeout, reconnect backoff, rate-limit cooldown and ping/pong.
-- The simulator receives a copy of the current validated book inside the state lock. Execution is atomic: either a full simulated market order or an error. Decimal amounts, cash, fee and position basis are tracked separately; history is bounded; demo and public-feed accounts are isolated.
-- Backtesting uses copied closed candles and runs after releasing the market state lock. A separate historical/event replay engine should replace this small candle-only routine when advanced strategies are implemented.
-- All assets are served from the executable. Loopback bind, Host allowlist, custom request header on mutations, no CORS, and a restrictive CSP are baseline local-web safeguards. No external API credentials are accepted.
-- No live-order adapter exists, so switching to Binance public data cannot interact with a Binance account.
+The executable embeds the HTML, JavaScript and CSS at compile time. Axum listens only on 127.0.0.1:8765. The HTTP layer checks the Host header, disallows cross-origin scripting and requires a custom request header on mutations. No exchange credentials or private APIs are used. Other processes on the computer are in the local trust boundary.
 
-## API contract
+The optional Windows `desktop` feature creates a Tao window and Wry WebView2 on the main thread. Top-level navigation stays on the terminal home page. Tokio workers process the market feed and serve UI requests. The window and browser builds share a single codebase. Closing the desktop window requests server shutdown and waits on the execution gate before stopping automation. In browser mode the Rust console owns the process lifetime.
 
-- `GET /api/state`: market selection/generation, candles, depth, trades, local timing, freshness, isolated account snapshot, known pairs, fee and notional assumptions.
-- `POST /api/select`: {source, symbol, interval}. Returns generation.
-- `POST /api/paper/orders`: {side, quantity: decimal string, generation}. Returns fill or error. Requires current fresh depth.
-- `POST /api/backtest`: {generation, fast, slow, capital, fee_bps, slippage_bps}. Returns a research report and equity points.
-- Mutation clients must send `Content-Type: application/json` and `X-Terminal-Request: 1`.
-- Monetary fields from the simulator are decimal strings; chart historical OHLCV and research statistics are floating-point. UTC timestamps are Unix milliseconds.
+## Market data and refresh
 
-## Performance work
+`src/market.rs` maintains a single active selection. Initial generation is based on startup time. Each source, pair or interval switch increments it, clears the book and history and wakes a Tokio watch receiver to replace the feed task. Late updates and orders must carry the current generation.
 
-Do not claim sub-millisecond performance solely because the code is Rust. Baseline target for local normalized event-to-book update: p99 under 1 ms on the user's Windows PC. Measure parsing, update, strategy, risk, queue, UI workload and network independently; record hardware, build, feed rate, duration and percentiles. Avoid allocating or serializing UI data in a future latency-critical strategy loop. The initial shared mutex is acceptable for a small single-market paper prototype; profile contention before moving to dedicated event queues or lock-free snapshots.
+The default adapter loads up to 1,000 public Binance Spot klines, then consumes trades, kline updates and partial depth snapshots (20 levels at 100 ms). It validates book order, rejects crossed or regressing snapshots and marks the book stale after three seconds. Reconnection uses a fresh REST seed and backoff. The last REST bar is excluded from research until confirmed. Only explicit demo selection or the --demo flag enables generated prices.
 
-## Validation gates
+The screener caches public ticker results independently for at least 30 seconds and respects rate-limit cooldowns. Up to 500 USDT rows are sorted by quote volume. The watchlist uses periodic ticker snapshots, independent of the selected instrument's book. The UI requests updates after about 180 ms on the active market, 450 ms in research or replay, and one second while hidden or disconnected. These are delays between requests. Network, scheduling, parsing and rendering add time.
 
-First run: `cargo fmt --check` after formatting, `cargo test`, release build and the manual demo/public-feed smoke path. Add state-transition/HTTP integration tests and adverse feed fixtures before real-money execution is even considered. Native build, integration, live connectivity and latency are not yet verified in the authoring environment.
+The normal state response contains the entire chart and saved fills. Clients may supply generation, revision and fill query parameters. A matching history revision returns only the current candle with tail=true. Backfills, corrections to older bars and new buckets invalidate the prefix. A matching fill id returns same_fills=true with an empty fills array. The browser verifies the generation, revision and last bar timestamp before merging. Errors force a full resync. The Rust market loop processes messages independently of UI polling.
+
+## Paper broker and strategy
+
+`src/paper.rs` walks opposite-side depth with decimal amounts. Max searches integer units of 0.00000001 against available depth, account limits, fees and the per-order notional cap. An untouched automatic size may shrink on submit. Manual quantities are executed in full or rejected. The simulator blocks repeat use of the same book snapshot. Only the active symbol's midpoint is updated. An inactive position can be stale.
+
+An async execution gate serializes selection changes, strategy controls and simulated orders. The simulator prepares a candidate account from fresh depth. A blocking worker writes and syncs a temporary ledger and renames it before publishing the account. Feed processing can continue during that write. A disconnected HTTP client cannot cancel an in-progress commit. Each source has a separate JSON file. The last consumed snapshot id is process-local.
+
+Automation starts flat in the selected market. A 300 ms task checks the session loss guard against realized P&L since start plus the active position's marked value minus cost. It evaluates strategy signals and optional per-position exits on the newest closed bar at most once per bar. Stale books pause the runner. A recovery evaluates the latest new closed candle, without replaying missed orders. Stopping never automatically liquidates a position.
+
+`src/research.rs` uses the same signal rules, with a different execution model. Research evaluates closed bars using floating-point calculations, a percentage of capital, fees and slippage, with simulated fills at the next open. The optimizer runs on a bounded grid with a common training start. Holdout starts with fresh capital and can use prior bars for indicator warmup. Both endpoints copy candle data and move CPU work to blocking workers.
+
+## Local interface
+
+All POST requests require JSON and the header `X-Terminal-Request: 1`. Monetary fields in the broker are decimal strings. Times are Unix milliseconds in UTC.
+
+| Method | Route | Purpose |
+| --- | --- | --- |
+| GET | /api/state | Market, account, strategy and refresh cursors |
+| GET | /api/screener | Cached public 24-hour ticker rows and timestamp |
+| POST | /api/select | Set source, symbol and interval |
+| POST | /api/paper/max | Return available quantity for side and generation |
+| POST | /api/paper/orders | Simulate side and quantity for generation, with optional use_max |
+| POST | /api/backtest | Evaluate rules and research assumptions |
+| POST | /api/optimize | Rank training parameters and evaluate selected holdout |
+| POST | /api/automation/start | Validate generation, strategy rules and optional loss_limit in USDT |
+| POST | /api/automation/stop | Stop the active runner |
+
+## Verification on Windows
+
+Close other terminal processes first. The integration checks use temporary data folders and explicit demo mode.
+
+```powershell
+cargo test --all-features
+cargo build
+python tests/engine_smoke.py target/debug/trading-terminal.exe
+cargo build --features desktop
+.\tests\desktop_smoke.ps1
+node --test tests/ui_logic.test.cjs
+python -m pip install playwright
+python -m playwright install chromium
+python tests/ui_contract.py
+```
+
+The engine test exercises the actual binary, including restarting it and verifying saved simulated fills. The desktop smoke test opens and closes a native window and checks the demo feed. It does not inspect WebView pixels. The browser test uses deterministic mock endpoints. Set CHROMIUM_PATH to an installed browser executable or TERMINAL_SCREENSHOT to a screenshot path if desired.
+
+For a manual live check, start without --demo, verify **Binance connected**, watch the book and trades change, select a different interval, then interrupt the network and confirm that paper orders disable. Reconnect and verify history reload. This check depends on the machine and network used.
+
+For a local microbenchmark, run `cargo test --release benchmark_partial_depth -- --ignored --nocapture`. This times synthetic single-level JSON parsing and book replacement. It cannot measure Binance round trips, chart display latency, or full simulated execution. The UI's local frame timer similarly excludes transit and rendering. Report the build, machine, workload and percentile distribution with any performance claims.

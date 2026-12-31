@@ -20,15 +20,23 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .with_maximized(true)
         .build(&events)?;
     let mut context = WebContext::new(Some(dir.join("WebView2")));
-    let _view = WebViewBuilder::new_with_web_context(&mut context)
+    let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(HOME)
         .with_navigation_handler(|url| url == HOME)
         .build(&window)?;
+    // Release WebView2 while the native window is still alive. Events generated
+    // by disposal must not put the event loop back to sleep.
+    let mut view = Some(view);
+    let mut closing = false;
     events.run_return(|event, _, flow| {
-        *flow = match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => ControlFlow::Exit,
-            _ => ControlFlow::Wait,
-        };
+        if matches!(event, Event::WindowEvent {
+            event: WindowEvent::CloseRequested | WindowEvent::Destroyed, ..
+        }) {
+            closing = true;
+            window.set_visible(false);
+            drop(view.take());
+        }
+        *flow = if closing { ControlFlow::Exit } else { ControlFlow::Wait };
     });
     Ok(())
 }

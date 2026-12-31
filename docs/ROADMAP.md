@@ -1,58 +1,27 @@
-# Development roadmap
+# Roadmap
 
-Scope: a standalone, no-subscription local trading research application, not a visual clone of another product and not a guaranteed-profit bot.
+## 0.2 — Windows paper workstation
 
-## M0 — initial implementation (current)
+- Windows desktop window and browser launchers using the same Rust engine, local configuration and embedded interface.
+- Public Binance history and selected-market trades, partial depth and candles. Explicit synthetic mode with separate persistent paper balances.
+- One chart with candles, line view, zoom, pan, horizontal levels, moving averages, volume, VWAP, Bollinger bands, RSI, MACD and historical stepping.
+- Timestamped watchlist and searchable 24-hour USDT screener.
+- Market-order simulation with depth-aware percentage sizing, Max, cash and holdings checks, fee estimates and saved fills.
+- Four long-only strategy families, CSV export, fixed-grid parameter comparisons and held-out evaluation. One optional paper runner with stale-data protection, session loss guard and manual stop.
+- Offline unit, HTTP integration, desktop lifecycle and browser acceptance checks. No recurring CI workflow on main.
 
-- [x] Rust/Axum skeleton and loopback server
-- [x] Public Binance Spot REST and WebSocket adapter (default), explicit offline synthetic mode; no automatic fallback
-- [x] Candles/line chart, scrolling, panning, timeframes, price overlays, volume
-- [x] Partial depth and recent trade display
-- [x] Decimal paper ledger, market depth sweep, fee model, stale data and notional checks
-- [x] Separate demo/public-feed accounts, cash, positions, fills
-- [x] Closed-candle SMA replay and buy-and-hold comparison
-- [x] Windows launcher, docs, unit test definitions, Node UI contract tests
-- [ ] Native compilation and Cargo.lock; successful Rust unit tests
-- [ ] Actual browser acceptance and Binance connectivity on Windows
-- [ ] Initial release-mode latency measurements
+## Next — data fidelity and reliability
 
-## M1 — reliable data foundation
+- Add exchange instrument metadata, precision and quantity filters, then test against saved public fixtures.
+- Reconcile incremental depth with snapshots and detect missing candles. Test reconnect gaps and feed overload.
+- Keep independent position marks for inactive instruments. Add a configurable watchlist, paper balance settings and ledger backup/recovery.
+- Measure release builds with realistic traffic. Separate feed parse, lock wait, strategy processing, persistence and screen-update timing.
 
-- Exchange exchangeInfo precision/filters and instrument metadata
-- Snapshot + differential depth synchronization, duplicate/gap recovery, reconnect and replay fixtures
-- Independently subscribed markets and consistent order book/trade timestamps
-- Durable local storage (evaluate SQLite for metadata/ledger and Parquet for bulk events)
-- Session persistence and restart recovery; configurable paper balance
-- Bounded queues, backpressure, explicit connection states, rate-limit handling, health/latency percentiles
-- Automated tests with offline fixtures and controlled live smoke tests
+## Later — analysis and simulation
 
-## M2 — market analysis workspace
+- Configurable indicator periods, saved chart layouts, annotations, price alerts and multiple panes.
+- Longer local history with reproducible datasets and walk-forward experiments.
+- Explicit simulated resting limit orders, cancellations, partial fills and liquidity assumptions.
+- Optional local research assistance outside the trading loop.
 
-- Multi-market screener, watchlists, searchable pairs, market statistics
-- Advanced zoom/pan, crosshair improvements, drawing and annotation tools
-- RSI/MACD/Bollinger and indicator settings, multi-pane and multi-chart layouts
-- Market alerts, historical downloads and replay controls
-- Consider integrating permissively licensed Lightweight Charts if it materially improves interaction; preserve an original interface
-
-## M3 — strategy research and simulation
-
-- Strategy interface and deterministic event-driven replay shared with paper engine
-- Multiple strategies with configurable risk constraints; paper-only automated execution
-- Limit-order model, partial fills, cancellation, fees, slippage and configurable exchange rules
-- Parameter experiments, out-of-sample/walk-forward tests, explicit train/test boundaries, reproducible datasets
-- Research reports with trade attribution, drawdown, baseline and latency profiles
-- Independent event ingestion/strategy and UI load stress tests
-
-## M4 — advanced execution, optional
-
-Only after M1–M3 validation and explicit user authorization: Binance Spot testnet adapter, idempotent order lifecycle, credential isolation through OS keychain, order reconciliation, clock-offset calibration, disconnect/kill switch and failure handling. No real-money order submission until explicitly requested and separately reviewed.
-
-Do not assume that low internal latency is equivalent to competitive high-frequency trading. Network/venue latency and realistic execution costs must be measured.
-
-## M5 — optional local AI research
-
-Use a local LLM only as a research assistant for proposed strategies, report interpretation, and experiments. Never put LLM decisions in time-critical execution or allow an AI to activate real-money trading autonomously.
-
-## Exit criteria
-
-Each milestone needs documented acceptance tests, Windows build instructions, measured behavior where performance claims are made, an updated roadmap, and a clear distinction between simulated and real data.
+Live trading, exchange credentials, leverage and withdrawals remain outside this project scope. Any future change to that boundary requires a separate explicit request and review.

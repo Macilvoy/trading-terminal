@@ -60,6 +60,7 @@ impl Account {
             .map(|p| p.mark * p.quantity - p.cost).unwrap_or_default()
     }
     pub fn position(&self, symbol: &str) -> Option<&Position> { self.positions.get(symbol) }
+    #[cfg(test)]
     pub fn view(&self)->AccountView { self.snapshot(true) }
     pub fn snapshot(&self, include_fills: bool)->AccountView {
         AccountView { cash:self.cash, equity:self.cash+self.positions.values().map(|p|p.quantity*p.mark).sum::<Decimal>(),

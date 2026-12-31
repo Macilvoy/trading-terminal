@@ -279,7 +279,7 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
         .layer(middleware::from_fn(loopback)).with_state(state);
     println!("Trading Terminal | http://127.0.0.1:8765 | paper trading only");
     let (close, closing) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
+    let mut server = tokio::spawn(async move {
         axum::serve(listener, app).with_graceful_shutdown(async { let _ = closing.await; }).await
     });
     #[cfg(all(windows, feature = "desktop"))]
@@ -292,7 +292,16 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
         let _gate = shutdown_state.execution.lock().await;
         automation_task.abort();
     }
-    server.await??;
+    // Idle WebView and external browser connections can otherwise keep the
+    // process alive after the owner has closed the terminal.
+    match tokio::time::timeout(std::time::Duration::from_secs(3), &mut server).await {
+        Ok(result) => result??,
+        Err(_) => {
+            server.abort();
+            let _ = server.await;
+            let _pending_write = shutdown_state.execution.lock().await;
+        }
+    }
     #[cfg(all(windows, feature = "desktop"))]
     window?;
     Ok(())

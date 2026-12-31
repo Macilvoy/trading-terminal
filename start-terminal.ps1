@@ -1,6 +1,10 @@
 # Build and launch the loopback terminal in the current console. Windows PowerShell 5.1+
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $cargoBin 'cargo.exe'))) {
+    $env:Path = "$cargoBin;$env:Path"
+}
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'Rust Cargo is missing. Install the Rust MSVC toolchain first: https://rustup.rs/'
 }
