@@ -65,3 +65,9 @@ For a manual live check, start without --demo, verify **Binance connected**, wat
 For a local microbenchmark, run `cargo test --release benchmark_diff_depth -- --ignored --nocapture`. This times synthetic differential JSON parsing, reconciliation against 1,000 levels per side and extraction of the top 20. The previous `benchmark_partial_depth` test remains as a comparison fixture. It cannot measure Binance round trips, chart display latency, or full simulated execution. The UI's local frame timer similarly excludes transit and rendering. Report the build, machine, workload and percentile distribution with any performance claims.
 
 For JavaScript-only profiling, set `$env:TERMINAL_UI_BENCH='1'` before running the Node tests. This adds 40 warm-up passes and 200 measured updates using 1,000 candles and 40 book levels with a stub DOM and no real drawing. Use browser performance tools on the target PC for rendering and end-to-end timings.
+
+### Depth reconciliation validation (2026-12-31)
+
+One-off Windows x64 hosted runner, Cargo release profile, 100,000 synthetic depth events with two bid changes and two ask changes per event. Snapshot contains 1,000 levels on each side. JSON parse, validation, map update and best-20 extraction measured together: p50 **3.2 µs**, p95 **5.0 µs**, p99 **5.6 µs**. These results exclude exchange/network delay, real feed contention, account persistence and rendering. The 17 Rust tests (2 opt-in benchmarks ignored by default), engine integration and 15 JS tests passed. Real Binance connectivity remains a manual acceptance check.
+
+Validation run: https://github.com/Macilvoy/trading-terminal/actions/runs/53007615189
