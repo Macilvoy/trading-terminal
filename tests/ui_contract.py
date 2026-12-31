@@ -19,6 +19,7 @@ fills = []
 positions = {}
 cash = 10000
 fresh = True
+automation = {"running":False}
 
 
 def snapshot():
@@ -33,7 +34,7 @@ def snapshot():
     px = candles[-1]["close"]
     book = {k:[{"price":str(px*(1+s*.00008*i)), "quantity":str(i*0.05+0.2)} for i in range(1,21)] for k,s in [("bids",-1),("asks",1)]}
     return {"market":{"selection":selection,"generation":generation,"candles":candles,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
-            "fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills},"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
+            "automation":automation,"fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills},"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -44,6 +45,10 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(code);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(encoded)));self.end_headers();self.wfile.write(encoded)
     def do_GET(self):
         if self.path=="/api/state":return self.respond(snapshot())
+        if self.path=="/api/screener":
+            return self.respond({"updated_ms":int(time.time()*1000),"rows":[
+                dict(symbol=s,lastPrice=str(p),highPrice=str(p*1.02),lowPrice=str(p*.99),priceChangePercent=str(i-2),quoteVolume=str(1e6/(i+1)))
+                for i,(s,p) in enumerate(zip(["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT"],[96500,3150,145,610,1.25]))]})
         return super().do_GET()
     def do_POST(self):
         global selection,generation,cash
@@ -52,6 +57,14 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path=="/api/select":
             selection=body;generation+=1
             return self.respond({"generation":generation})
+        if self.path=="/api/paper/max":
+            return self.respond({"quantity":"0.04" if body["side"]=="buy" else "0.01"})
+        if self.path=="/api/automation/start":
+            automation.update(running=True,market=selection["symbol"],rules=body,message="Waiting",loss_limit=body["loss_limit"])
+            return self.respond(automation)
+        if self.path=="/api/automation/stop":
+            automation.update(running=False,message="Stopped")
+            return self.respond(automation)
         if self.path=="/api/paper/orders":
             assert body["generation"]==generation
             q=float(body["quantity"])
@@ -85,10 +98,53 @@ def main():
             assert page.locator("#submitOrder").is_enabled()
             assert page.locator("#chart").evaluate("c=>c.width>300 && c.height>200")
             if os.environ.get("TERMINAL_SCREENSHOT"):page.screenshot(path=os.environ["TERMINAL_SCREENSHOT"],full_page=True)
+            for width,height in [(1920,1080),(1366,768),(1280,720),(1024,768),(810,900),(390,844)]:
+                page.set_viewport_size({"width":width,"height":height})
+                assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth"),width
+                assert page.locator("#chart").bounding_box()["height"]>195,width
+                if width>=1024:
+                    box=page.locator("#submitOrder").bounding_box()
+                    assert box["y"]+box["height"]<=height,(width,box)
+                for panel in ["#orderPanel","#bookPanel","#chartPanel"]:
+                    assert page.locator(panel).evaluate("x=>x.scrollWidth<=x.clientWidth+1 && x.scrollHeight<=x.clientHeight+1"),(width,panel)
+            page.set_viewport_size({"width":1366,"height":768})
+            page.locator("#showTape").click()
+            assert page.locator("#marketTrades").is_visible()
+            page.locator("#showBook").click()
+            page.locator("#expandChart").click()
+            assert not page.locator("#orderPanel").is_visible()
+            page.keyboard.press("Escape")
+            page.locator("#replayToggle").click()
+            assert not page.locator("#orderPanel").is_visible()
+            assert page.locator("#submitOrder").is_disabled()
+            page.locator("#replayStep").click()
+            page.locator("#replayToggle").click()
+            page.locator("#maxQuantity").click()
+            page.wait_for_function("document.querySelector('#quantity').value==='0.04'")
+            page.locator('[data-percent="25"]').click()
+            page.wait_for_function("document.querySelector('#quantity').value==='0.01'")
+            page.locator("#sellSide").click()
+            assert page.locator("#quantity").input_value()==""
+            page.locator("#maxQuantity").click()
+            page.wait_for_function("document.querySelector('#quantity').value==='0.01'")
+            page.locator("#buySide").click()
+            page.locator('[data-page="automation"]').click()
+            page.locator("#startAuto").click()
+            page.locator("#autoBanner").wait_for(state="visible")
+            page.locator('[data-page="market"]').click()
+            assert page.locator("#submitOrder").is_disabled()
+            page.locator("#quickStop").click()
+            page.locator("#autoBanner").wait_for(state="hidden")
+            page.locator('[data-page="screener"]').click()
+            page.locator("#screenSearch").fill("SOL")
+            page.locator('[data-screen-symbol="SOLUSDT"]').click()
+            page.wait_for_function("document.querySelector('#symbolTitle').textContent==='SOL' && !document.querySelector('#submitOrder').disabled")
             page.locator("#chartType").click()
             assert page.locator("#chartType").inner_text()=="Line"
+            page.locator("#studyMenu summary").click()
             page.locator("#emaToggle").click()
             assert page.locator("#emaToggle").get_attribute("aria-pressed")=="true"
+            page.locator("#studyMenu summary").click()
             page.locator("#chart").hover()
             page.mouse.wheel(0,-300)
             page.locator("#resetView").click()

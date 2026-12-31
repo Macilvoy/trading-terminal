@@ -10,50 +10,89 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>Trading Terminal</strong><small>LOCAL WORKSPACE</small></div></div>
-  <nav class="mainnav" aria-label="Workspace"><button class="nav active" data-page="market">Markets</button><button class="nav" data-page="screener">Screener</button><button class="nav" data-page="research">Research</button><button class="nav" data-page="automation">Strategies</button></nav>
-  <div class="topright"><span class="pill paper"><span class="dot"></span> PAPER ONLY</span><label class="source-label"><span>Feed</span><select id="source"><option value="binance" selected>Binance public</option><option value="demo">Synthetic demo (offline)</option></select></label></div>
+  <div class="brand">
+    <svg viewBox="0 0 36 36" aria-hidden="true"><path fill="#a195ff" d="M1 23 12 4h9L6 30Z"/><path fill="#7865f7" d="M11 32 27 4h8L19 32Z"/><path fill="#43e2bd" d="m25 32 7-12 4 7-3 5Z"/></svg>
+    Trading Terminal
+  </div>
+  <nav class="mainnav" aria-label="Workspace">
+    <button class="nav active" data-page="market"><svg viewBox="0 0 24 24"><path d="M5 4v4m0 7v5M12 2v3m0 7v5m7-9v4m0 6v4"/><rect x="3" y="8" width="4" height="7"/><rect x="10" y="5" width="4" height="7"/><rect x="17" y="12" width="4" height="6"/></svg>Markets</button>
+    <button class="nav" data-page="screener"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 11l3-3 2 3 3-3"/></svg>Screener</button>
+    <button class="nav" data-page="research"><svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v6L4 19q-1 2 2 2h12q3 0 2-2L14 9V3M7 14h10"/></svg>Research</button>
+    <button class="nav" data-page="automation"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="4"/><path d="M12 2v4M8 11v2m8-2v2M9 16h6"/></svg>Strategies</button>
+  </nav>
+  <div class="topright"><span class="pill paper"><span class="dot"></span> Paper only</span><label class="source-label"><span>Feed</span><select id="source"><option value="binance" selected>Binance public</option><option value="demo">Synthetic demo</option></select></label></div>
 </header>
 <main>
+  <div class="notice" id="autoBanner" hidden><span id="runningText"></span><button class="tool danger" id="quickStop">Stop strategy</button></div>
   <section class="market-header">
     <div class="market-identity">
       <div class="asset-icon" id="assetIcon">BTC</div>
       <div><div class="symbol-line"><h1 id="symbolTitle">BTC</h1><span>/ USDT</span><span class="spot">SPOT</span></div><div class="caption" id="sourceDescription">Binance public spot · simulated orders only</div></div>
     </div>
     <div class="headline-price"><strong id="price">—</strong><span id="priceMove" class="caption">Awaiting data</span></div>
-    <div class="metric"><span>History high</span><strong id="rangeHigh">—</strong></div>
-    <div class="metric"><span>History low</span><strong id="rangeLow">—</strong></div>
+    <div class="metric"><span>High · loaded bars</span><strong id="rangeHigh">—</strong></div>
+    <div class="metric"><span>Low · loaded bars</span><strong id="rangeLow">—</strong></div>
     <div class="metric"><span>Best spread</span><strong id="spread">—</strong></div>
     <div class="feed-health"><span class="health-status" id="status"><span class="dot"></span> Connecting</span><small id="timing">Market update —</small></div>
   </section>
   <div class="notice" id="notice" role="status" hidden></div>
   <section id="marketPage" class="working-grid">
-    <aside class="watch panel">
-      <div class="panel-title"><h2>Markets</h2><span class="tiny">USDT</span></div>
-      <div id="watchlist" class="watchlist" aria-label="Market selection"></div>
-      <div class="watch-info"><span class="section-label">CONNECTION</span><p id="connectionDetail">Starting local engine</p><div class="mini-metric"><span>Book age</span><b id="bookAge">—</b></div><div class="mini-metric"><span>Local frame</span><b id="frameTime">—</b></div><p class="muted">Local frame processing excludes network transit and exchange execution.</p></div>
-    </aside>
-    <section class="chart-panel panel">
-      <div class="chart-top"><div><h2>Price chart</h2><span class="caption" id="chartLabel">BTC / USDT · 5m</span></div><button id="resetView" class="tool" title="Reset zoom and pan">Reset view</button></div>
+    <section class="chart-panel panel" id="chartPanel">
       <div class="chart-tools">
         <div id="intervals" class="segmented" aria-label="Chart interval"></div>
-        <div class="chart-controls"><button id="chartType" class="tool" title="Toggle candlestick or line chart">Candles</button><button id="smaToggle" class="tool active" aria-pressed="true">SMA 20</button><button id="emaToggle" class="tool" aria-pressed="false">EMA 50</button><button id="volumeToggle" class="tool active" aria-pressed="true">Volume</button><button id="bollToggle" class="tool" aria-pressed="false">BB</button><button id="vwapToggle" class="tool" aria-pressed="false">VWAP</button><button id="rsiToggle" class="tool" aria-pressed="false">RSI</button><button id="macdToggle" class="tool" aria-pressed="false">MACD</button></div>
+        <div class="chart-controls">
+          <button id="chartType" class="tool" title="Toggle candle or line chart">Candles</button>
+          <details id="studyMenu"><summary class="tool">Indicators</summary>
+            <div class="studies">
+              <button id="smaToggle" class="tool active" aria-pressed="true" title="Simple moving average, 20 bars">SMA 20</button>
+              <button id="emaToggle" class="tool" aria-pressed="false" title="Exponential moving average, 50 bars">EMA 50</button>
+              <button id="bollToggle" class="tool" aria-pressed="false">Bollinger bands</button>
+              <button id="vwapToggle" class="tool" aria-pressed="false" title="Volume-weighted average price across loaded bars">VWAP</button>
+              <button id="volumeToggle" class="tool active" aria-pressed="true">Volume</button>
+              <button id="rsiToggle" class="tool" aria-pressed="false">RSI 14</button>
+              <button id="macdToggle" class="tool" aria-pressed="false">MACD</button>
+            </div>
+          </details>
+          <button id="replayToggle" class="tool">Replay</button>
+          <button id="expandChart" class="tool square" aria-pressed="false" aria-label="Expand chart" title="Expand chart">
+            <svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg>
+          </button>
+        </div>
       </div>
-      <div class="analysis-tools"><button id="replayToggle" class="tool">Replay</button><button id="replayStep" class="tool" disabled>Step +1</button><input id="replaySlider" type="range" min="0" max="1" value="0" hidden aria-label="Replay position"><span id="replayLabel" class="caption"></span><button id="levelToggle" class="tool" aria-pressed="false">Draw level</button><button id="clearLevels" class="tool">Clear levels</button></div>
+      <div class="analysis-tools" id="replayTools" hidden><span id="replayLabel"></span><input id="replaySlider" type="range" min="0" max="1" value="0" hidden aria-label="Replay position"><button id="replayStep" class="tool" disabled>Step +1</button></div>
       <div class="chart-readout" id="chartReadout">Awaiting candle history</div>
       <div class="chart-area" id="chartArea"><canvas id="chart" aria-label="Interactive price chart"></canvas><div class="chart-empty" id="chartEmpty">Waiting for candle history</div></div>
       <div class="oscillator" id="oscillator" hidden><canvas id="oscChart" aria-label="RSI or MACD indicator chart"></canvas></div>
-      <div class="chart-footer"><span id="legend"><i class="legend-dot blue"></i> SMA 20</span><span>Scroll to zoom · drag to pan · UTC</span></div>
+      <div class="chart-footer">
+        <span id="legend">SMA 20</span>
+        <div class="drawing">
+          <button id="levelToggle" class="tool" aria-pressed="false" title="Click on the chart to place a horizontal price level">Draw level</button>
+          <button id="clearLevels" class="tool" hidden>Clear levels</button>
+          <button id="resetView" class="tool" title="Reset zoom and pan">Reset view</button>
+        </div>
+      </div>
+      <div class="chart-caption"><span id="chartLabel">BTC / USDT · 5m</span><span>Scroll to zoom · Drag to pan · UTC</span></div>
     </section>
-    <aside class="book-panel panel">
-      <div class="panel-title"><h2>Order book</h2><span class="tiny" id="bookKind">8 OF 20</span></div>
-      <div class="column-head order-row"><span>Price (USDT)</span><span>Size</span></div>
-      <div id="asks" class="book-side"></div>
-      <div class="book-mid"><span id="midPrice">—</span><small id="bookSpread">Spread —</small></div>
-      <div id="bids" class="book-side"></div><div class="imbalance"><span>Visible depth imbalance</span><div class="imbalance-bar"><i id="bidRatio"></i></div><small id="imbalanceText">—</small></div>
-      <div class="panel-title trade-title"><h2>Recent trades</h2><span class="tiny">LATEST</span></div>
-      <div class="column-head trade-row"><span>Price</span><span>Size</span><span>UTC</span></div>
-      <div id="marketTrades" class="recent-trades"></div>
+    <aside class="book-panel panel" id="bookPanel">
+      <div class="panel-title">
+        <div class="tabs"><button class="tab active" id="showBook" aria-pressed="true">Order book</button><button class="tab" id="showTape" aria-pressed="false">Trades</button></div>
+        <span class="tiny" id="bookKind">L2</span>
+      </div>
+      <div class="depth" id="depth">
+        <div class="column-head order-row"><span>Price (USDT)</span><span id="sizeHeading">Size</span></div>
+        <div id="asks" class="book-side"></div>
+        <div class="book-mid"><span id="midPrice">—</span><small id="bookSpread">Spread —</small></div>
+        <div id="bids" class="book-side"></div>
+        <div class="imbalance"><small id="imbalanceText">—</small><div class="imbalance-bar"><i id="bidRatio"></i></div></div>
+      </div>
+      <div id="tape" hidden>
+        <div class="column-head trade-row"><span>Price</span><span>Size</span><span>UTC</span></div>
+        <div id="marketTrades" class="recent-trades"></div>
+      </div>
+    </aside>
+    <aside class="watch panel">
+      <div class="panel-title"><h2>Watchlist</h2><span id="watchTime" class="tiny" title="24-hour change and snapshot time in UTC">USDT</span></div>
+      <div id="watchlist" class="watchlist" aria-label="Market selection"></div>
     </aside>
     <section class="portfolio panel">
       <div class="panel-title"><h2>Paper portfolio</h2><span id="accountMode" class="tiny">BINANCE PAPER</span></div>
@@ -65,18 +104,25 @@
       </div>
       <div class="portfolio-tabs"><button class="tab active" data-tab="positions">Positions <span id="positionCount">0</span></button><button class="tab" data-tab="fills">Fill history <span id="fillCount">0</span></button></div>
       <div id="positions" class="table-wrap"></div><div id="fills" class="table-wrap" hidden></div>
-      <div class="portfolio-foot">Local paper ledger · separate balances for demo and Binance · no real orders</div>
+      
     </section>
-    <section class="order-panel panel">
+    <section class="order-panel panel" id="orderPanel">
       <div class="panel-title"><h2>Paper order</h2><span class="tiny">MARKET</span></div>
       <div class="side-selector"><button id="buySide" class="side-buy active" aria-pressed="true">Buy</button><button id="sellSide" class="side-sell" aria-pressed="false">Sell</button></div>
       <form id="orderForm">
-        <label for="quantity">Base asset quantity <span id="orderAsset">BTC</span></label>
-        <div class="quantity-group"><input id="quantity" type="number" inputmode="decimal" step="0.00000001" min="0.00000001" placeholder="0.00000000" required><button id="maxQuantity" class="tool max-button" type="button" disabled>Max</button></div>
         <div class="mini-metric"><span id="availableLabel">Available USDT</span><b id="availableAmount">—</b></div>
-        <div class="mini-metric"><span>Est. notional</span><b id="estimated">—</b></div>
-        <div class="mini-metric"><span>Assumed fee</span><b id="feeRate">0.10%</b></div>
-        <div class="mini-metric"><span>Max order notional</span><b id="orderLimit">2,500 USDT</b></div>
+        <label for="quantity">Quantity</label>
+        <div class="quantity-group"><input id="quantity" type="number" inputmode="decimal" step="0.00000001" min="0.00000001" max="1000000" placeholder="0.00" required><b id="orderAsset">BTC</b></div>
+        <div class="sizing">
+          <button class="tool" type="button" data-percent="25" disabled>25%</button>
+          <button class="tool" type="button" data-percent="50" disabled>50%</button>
+          <button class="tool" type="button" data-percent="75" disabled>75%</button>
+          <button id="maxQuantity" class="tool max-button" type="button" disabled>Max</button>
+        </div>
+        <div class="mini-metric"><span>Order value</span><b id="estimated">—</b></div>
+        <div class="mini-metric"><span>Fee · <span id="feeRate">0.10%</span></span><b id="estimatedFee">—</b></div>
+        <div class="mini-metric"><span>Order cap</span><b id="orderLimit">2,500 USDT</b></div>
+        <div class="mini-metric total"><span id="totalLabel">Est. cost</span><b id="orderTotal">—</b></div>
         <button type="submit" id="submitOrder" class="primary buy" disabled>Simulate buy</button>
         <div class="form-status" id="orderStatus" role="status">Awaiting fresh market data</div>
       </form>
@@ -107,7 +153,7 @@
       <div class="chart-footer"><span><i class="legend-dot blue"></i> Strategy <i class="legend-dot amber"></i> Buy and hold</span><span>Mark-to-market equity · not liquidated at end</span></div>
       <div class="research-section"><div class="section-head"><h2>Executions</h2><button id="exportResults" class="tool" type="button" disabled>Export CSV</button></div><div id="researchFills" class="table-wrap"></div></div>
       <div class="research-section" id="optimizerPanel" hidden><h2>Training trials and unseen holdout</h2><div id="optimizerResults" class="table-wrap"></div></div>
-      <p class="research-note">Candle approximation, not exchange execution. Stops are evaluated at candle close; execution is at the following open. Holdout results are not guarantees of future performance.</p>
+      <p class="research-note">Candle approximation, not exchange execution. Stops are evaluated at candle close and execute at the next open. Holdout results are not guarantees of future performance.</p>
     </section>
   </section>
   <section id="screenerPage" class="panel screener-page" hidden>
@@ -119,21 +165,28 @@
     <section class="panel configuration"><div class="panel-title"><h2>Automated paper strategy</h2><span class="tiny">SIMULATION ONLY</span></div><p class="caption">Runs inside the Rust process on the selected market, even if the browser is closed. A market change or restart stops automation.</p>
       <form id="autoForm">
         <label>Strategy<select id="autoStrategy"><option value="sma">SMA crossover</option><option value="ema">EMA crossover</option><option value="rsi">RSI mean reversion</option><option value="breakout">Channel breakout</option></select></label>
-        <div class="form-grid"><label>First parameter<input id="autoFast" type="number" min="2" max="199" value="10" required></label><label>Second parameter<input id="autoSlow" type="number" min="3" max="200" value="30" required></label></div>
+        <div class="form-grid"><label><span id="autoFastLabel">Fast period</span><input id="autoFast" type="number" min="2" max="199" value="10" required></label><label><span id="autoSlowLabel">Slow period</span><input id="autoSlow" type="number" min="3" max="200" value="30" required></label></div>
         <label>Allocation of each permitted buy (%)<input id="autoAllocation" type="number" min="0.1" max="100" step="0.1" value="25" required></label>
         <div class="form-grid"><label>Stop loss % (0 off)<input id="autoStop" type="number" min="0" max="100" step="0.1" value="0"></label><label>Take profit % (0 off)<input id="autoTake" type="number" min="0" max="100" step="0.1" value="0"></label></div>
+        <label>Stop at session loss (USDT, 0 off)<input id="lossLimit" type="number" min="0" max="1000000" step="0.01" value="100" required></label>
         <button id="startAuto" class="primary" type="submit" disabled>Start paper strategy</button>
         <button id="stopAuto" class="tool wide danger" type="button" disabled>Stop strategy</button>
+        <div id="autoError" class="error" role="alert"></div>
         <div id="autoStatus" class="form-status" role="status">Not running.</div>
       </form>
     </section>
     <section class="panel results"><div class="panel-title"><h2>Strategy monitor</h2><span id="autoBadge" class="tiny">STOPPED</span></div>
       <div class="research-metrics" id="autoMetrics"><div class="empty">No active strategy.</div></div>
       <div class="research-section"><h2>Recent paper fills</h2><div id="autoFills" class="table-wrap"></div></div>
-      <p class="research-note">One strategy per session, selected market only. The strategy waits for the next closed candle. Changing markets stops it; stopping does not sell open positions. Fees and market depth are simulated. Existing manual positions must be closed before starting.</p>
+      <p class="research-note">One strategy per session, selected market only. The strategy waits for the next closed candle. Changing markets stops it. The session loss guard uses the selected position’s last midpoint and realized P&amp;L since start. Stopping leaves open positions in your portfolio. Fees and market depth are simulated. Existing manual positions must be closed before starting.</p>
     </section>
   </section>
 </main>
-<footer><span>Trading Terminal v0.2</span><span>Local Rust engine · unsigned public market data · simulated execution</span></footer>
+<footer>
+  <span id="connectionDetail">Starting local engine</span>
+  <span>Book age <b id="bookAge">—</b></span>
+  <span title="Time spent processing the last local frame. Excludes network transit.">Local frame <b id="frameTime">—</b></span>
+  <span>Trading Terminal v0.2</span>
+</footer>
 </body>
 </html>

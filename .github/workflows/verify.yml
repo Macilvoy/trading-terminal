@@ -14,8 +14,19 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --all-features
+      - run: cargo build
+      - run: python tests/engine_smoke.py target/debug/trading-terminal.exe
+      - run: cargo build --features desktop
+      - run: ./tests/desktop_smoke.ps1
       - run: node --test tests/ui_logic.test.cjs
       - run: python -m pip install playwright
       - run: python tests/ui_contract.py
         env:
+          TERMINAL_SCREENSHOT: terminal-fixture.png
           CHROMIUM_PATH: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: terminal-fixture
+          path: terminal-fixture.png
+          retention-days: 1

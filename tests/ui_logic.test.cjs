@@ -95,3 +95,58 @@ test('backtest configuration reaches endpoint and renders result',async()=>{
  assert.match(e.researchMetrics.innerHTML,/10,234.00 USDT/);assert.match(e.researchStatus.textContent,/100 closed bars/);
  assert.equal(JSON.parse(calls.at(-1).options.body).slippage_bps,5);
 });
+test('sizing rounds down to eight decimal places on both sides and opts in to the execution cap',async()=>{
+ const {elements:e,run,calls,queues}=setup();
+ assert.equal(run("fractionOfMax('0.00000003',50)"),'0.00000001');
+ assert.equal(run("fractionOfMax('1000000',75)"),'750000');
+ queues.push({body:{quantity:'0.34257123'}});
+ await e.maxQuantity.listeners.click();
+ assert.equal(e.quantity.value,'0.34257123');
+ assert.equal(calls.at(-1).url,'/api/paper/max');
+ queues.push({body:{symbol:'BTCUSDT',quantity:'0.34',price:'131'}});
+ await e.orderForm.listeners.submit({preventDefault(){}});
+ assert.equal(JSON.parse(calls.at(-1).options.body).use_max,true);
+ assert.match(e.orderStatus.textContent,/Filled 0.34 BTC/);
+ e.sellSide.listeners.click();queues.push({body:{quantity:'0.34'}});
+ await run('sizeOrder(25)');
+ assert.equal(e.quantity.value,'0.085');
+ assert.equal(JSON.parse(calls.at(-1).options.body).side,'sell');
+ e.quantity.value='0.01';e.quantity.listeners.input();
+ assert.equal(run('maxInput'),null);
+});
+test('a late sizing reply cannot overwrite manual edits or the opposite side',async()=>{
+ const {elements:e,queues}=setup();
+ queues.push({body:{quantity:'2'}});
+ let pending=e.maxQuantity.listeners.click();e.quantity.value='0.254';e.quantity.listeners.input();await pending;
+ assert.equal(e.quantity.value,'0.254');
+ queues.push({body:{quantity:'3'}});
+ pending=e.maxQuantity.listeners.click();e.sellSide.listeners.click();await pending;
+ assert.equal(e.quantity.value,'0.254');
+});
+test('cached candles and fills are reused only for a matching generation and revision',()=>{
+ const {run}=setup();
+ run('data.market.history_revision=12;data.account.fills=[{id:7}];');
+ assert.equal(run('mergeSnapshot(data,{tail:true,same_fills:true,account:{},market:{generation:1,history_revision:12,candles:[{time:data.market.candles.at(-1).time,close:987}]}}).market.candles.length'),300);
+ assert.equal(run('mergeSnapshot(data,{same_fills:true,account:{},market:{generation:1}}).account.fills[0].id'),7);
+ assert.throws(()=>run('mergeSnapshot(data,{tail:true,market:{generation:2}})'),/cache expired/);
+ assert.throws(()=>run('mergeSnapshot(data,{tail:true,market:{generation:1,history_revision:13}})'),/history changed/);
+});
+test('historical replay, active strategy and stale feeds each block manual sizing',()=>{
+ const {elements:e,run}=setup();
+ e.replayToggle.listeners.click();assert.equal(e.submitOrder.disabled,true);assert.equal(e.maxQuantity.disabled,true);
+ assert.match(e.priceMove.textContent,/Replay/);
+ e.replayStep.listeners.click();assert.equal(run('replay.index'),61);
+ e.replayToggle.listeners.click();assert.equal(e.submitOrder.disabled,false);
+ run("state.automation={running:true,market:'BTCUSDT',message:'Paper only'};render();");
+ assert.equal(e.autoBanner.hidden,false);assert.equal(e.maxQuantity.disabled,true);assert.equal(e.quickStop.disabled,false);
+ run("state.automation.running=false;state.fresh=false;render();");
+ assert.equal(e.autoBanner.hidden,true);assert.equal(e.maxQuantity.disabled,true);
+});
+test('screener does not inject cached public rows into demo mode',()=>{
+ const {elements:e,run}=setup();
+ run("screenData={updated_ms:1,rows:[{symbol:'BTCUSDT',lastPrice:'95000',priceChangePercent:'2',highPrice:'96000',lowPrice:'92000',quoteVolume:'1000'}]};renderControls();");
+ assert.match(e.watchlist.innerHTML,/95,000/);
+ run("selected.source='demo';renderControls();");
+ assert.doesNotMatch(e.watchlist.innerHTML,/95,000/);
+ assert.equal(run("priceFmt('0.00000001')"),'0.00000001');
+});

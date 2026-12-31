@@ -55,10 +55,17 @@ impl Account {
     pub fn mark(&mut self,symbol:&str,price:Decimal) {
         if let Some(p)=self.positions.get_mut(symbol) { p.mark=price; p.mark_time=now_ms(); }
     }
-    pub fn view(&self)->AccountView {
-        AccountView { cash:self.cash, equity:self.cash+self.positions.values().map(|p|p.quantity*p.mark).sum::<Decimal>(),
-            realized:self.realized, fees:self.fees, positions:self.positions.clone(), fills:self.fills.clone() }
+    pub fn session_value(&self, symbol: &str) -> Decimal {
+        self.realized + self.positions.get(symbol)
+            .map(|p| p.mark * p.quantity - p.cost).unwrap_or_default()
     }
+    pub fn position(&self, symbol: &str) -> Option<&Position> { self.positions.get(symbol) }
+    pub fn view(&self)->AccountView { self.snapshot(true) }
+    pub fn snapshot(&self, include_fills: bool)->AccountView {
+        AccountView { cash:self.cash, equity:self.cash+self.positions.values().map(|p|p.quantity*p.mark).sum::<Decimal>(),
+            realized:self.realized, fees:self.fees, positions:self.positions.clone(), fills:if include_fills {self.fills.clone()} else {Vec::new()} }
+    }
+    pub fn fill_id(&self) -> u64 { self.next_id - 1 }
     pub fn quantity(&self,symbol:&str)->Decimal {
         self.positions.get(symbol).map(|p|p.quantity).unwrap_or_default()
     }

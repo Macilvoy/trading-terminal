@@ -1,3 +1,7 @@
+#![cfg_attr(all(windows, feature = "desktop", not(test)), windows_subsystem = "windows")]
+
+#[cfg(all(windows, feature = "desktop"))]
+mod desktop;
 mod market;
 mod paper;
 mod research;
@@ -5,7 +9,7 @@ mod storage;
 mod automation;
 mod screener;
 
-use axum::{extract::{State, Request}, http::{header, HeaderMap, StatusCode}, middleware::{self,Next},
+use axum::{extract::{State, Request, Query}, http::{header, HeaderMap, StatusCode}, middleware::{self,Next},
     response::{Html, IntoResponse, Response}, routing::{get,post}, Json, Router};
 use market::{Market,Selection,Shared,Source};
 use paper::{Account,Side};
@@ -18,7 +22,7 @@ use automation::Automation;
 
 pub struct Engine { market:Market, demo:Account, binance:Account, automation:Automation }
 impl Engine {
-    fn new(sel:Selection,demo:Account,binance:Account)->Self { Self {market:Market::new(sel,1),demo,binance,automation:Automation::default()} }
+    fn new(sel:Selection,demo:Account,binance:Account)->Self { Self {market:Market::new(sel,market::now_ms()),demo,binance,automation:Automation::default()} }
     fn account_mut(&mut self,source:Source)->&mut Account { match source {Source::Demo=>&mut self.demo,Source::Binance=>&mut self.binance} }
     fn account(&self,source:Source)->&Account { match source {Source::Demo=>&self.demo,Source::Binance=>&self.binance} }
 }
@@ -51,14 +55,26 @@ async fn loopback(request:Request,next:Next)->Response {
 async fn index()->Html<&'static str> { Html(include_str!("../web/index.html")) }
 async fn css()->impl IntoResponse { ([(header::CONTENT_TYPE,"text/css; charset=utf-8")],include_str!("../web/style.css")) }
 async fn js()->impl IntoResponse { ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/app.js")) }
-async fn snapshot(State(app):State<App>)->Json<Value> {
-    let (m,account,automation)={
+#[derive(Default, Deserialize)]
+struct Cursor {
+    generation: Option<u64>,
+    revision: Option<u64>,
+    fill: Option<u64>,
+}
+async fn snapshot(State(app):State<App>, Query(cursor):Query<Cursor>)->Json<Value> {
+    let (m,account,automation,tail,same_fills,fill_id)={
         let e=app.engine.lock().expect("engine lock");
-        (e.market.clone(), e.account(e.market.selection.source).view(),e.automation.clone())
+        let a = e.account(e.market.selection.source);
+        let same = cursor.generation == Some(e.market.generation);
+        let tail = same && cursor.revision == Some(e.market.history_revision) && !e.market.candles.is_empty();
+        let same_fills = same && cursor.fill == Some(a.fill_id());
+        let mut m = e.market.clone();
+        if tail { m.candles = vec![*m.candles.last().unwrap()]; }
+        (m, a.snapshot(!same_fills), e.automation.clone(), tail, same_fills, a.fill_id())
     };
     let age=m.last_book.map(|t|t.elapsed().as_millis() as u64);
     let fresh=m.fresh();
-    Json(json!({"market":m,"fresh":fresh,"book_age_ms":age,"account":account,"automation":automation,
+    Json(json!({"tail":tail,"same_fills":same_fills,"fill_id":fill_id,"market":m,"fresh":fresh,"book_age_ms":age,"account":account,"automation":automation,
         "symbols":market::SYMBOLS,"intervals":market::INTERVALS,"fee_bps":paper::FEE_BPS,"max_order_notional":paper::MAX_ORDER_NOTIONAL}))
 }
 async fn select_market(State(app):State<App>,headers:HeaderMap,Json(sel):Json<Selection>)->Result<Json<Value>,ApiError> {
@@ -74,7 +90,11 @@ async fn select_market(State(app):State<App>,headers:HeaderMap,Json(sel):Json<Se
     Ok(Json(json!({"generation":generation})))
 }
 #[derive(Deserialize)]
-struct Order { side:Side, quantity:String, generation:u64 }
+struct Order {
+    side:Side, quantity:String, generation:u64,
+    #[serde(default)]
+    use_max:bool,
+}
 #[derive(Deserialize)]
 struct MaxOrder { side:Side, generation:u64 }
 async fn max_order(State(app):State<App>,headers:HeaderMap,Json(req):Json<MaxOrder>)->Result<Json<Value>,ApiError>{
@@ -107,14 +127,23 @@ async fn commit_fill(app:&App,source:Source,mut account:Account)->Result<(),Stri
 async fn paper_order(State(app):State<App>,headers:HeaderMap,Json(order):Json<Order>)->Result<Json<paper::Fill>,ApiError>{
     guard(&headers)?;
     let qty=Decimal::from_str(&order.quantity).map_err(|_|err("Enter a decimal quantity"))?;
+    // A dropped HTTP response must not separate a successful write from its in-memory commit.
+    tokio::spawn(async move {
     let _gate=app.execution.lock().await;
     let (source,account,fill)={
         let e=app.engine.lock().expect("engine lock");
         if e.automation.running{return Err(err("Stop automation before placing a manual paper order"));}
-        prepare_fill(&e,order.side,qty,order.generation).map_err(err)?
+        let size = if order.use_max {
+            let m = &e.market;
+            let limit = e.account(m.selection.source).max_quantity(&m.selection.symbol, order.side, &m.book);
+            if limit.is_zero() { return Err(err("No available simulated quantity")); }
+            qty.min(limit)
+        } else { qty };
+        prepare_fill(&e,order.side,size,order.generation).map_err(err)?
     };
     commit_fill(&app,source,account).await.map_err(err)?;
     Ok(Json(fill))
+    }).await.map_err(|e|err(e.to_string()))?
 }
 #[derive(Deserialize)]
 struct Backtest { generation:u64, #[serde(flatten)] rules:research::Rules, #[serde(flatten)] assumptions:research::Assumptions }
@@ -136,9 +165,12 @@ async fn optimize(State(app):State<App>,headers:HeaderMap,Json(req):Json<Backtes
     Ok(Json(result))
 }
 #[derive(Deserialize)]
-struct StartAutomation{generation:u64,#[serde(flatten)] rules:research::Rules}
+struct StartAutomation{generation:u64,#[serde(default)] loss_limit:Decimal,#[serde(flatten)] rules:research::Rules}
 async fn start_automation(State(app):State<App>,headers:HeaderMap,Json(req):Json<StartAutomation>)->Result<Json<Automation>,ApiError>{
     guard(&headers)?;req.rules.validate().map_err(err)?;
+    if req.loss_limit < Decimal::ZERO || req.loss_limit > Decimal::from(1_000_000) {
+        return Err(err("Invalid session loss limit"));
+    }
     let _gate=app.execution.lock().await;
     let mut e=app.engine.lock().expect("engine lock");
     if e.automation.running{return Err(err("Automation already running"));}
@@ -147,7 +179,8 @@ async fn start_automation(State(app):State<App>,headers:HeaderMap,Json(req):Json
     let closed=e.market.candles.iter().filter(|c|c.closed).count();
     if closed<req.rules.warmup(){return Err(err("Not enough closed candles"));}
     let last=e.market.candles.iter().rev().find(|c|c.closed).map(|c|c.time);
-    e.automation=Automation{running:true,generation:req.generation,market:e.market.selection.symbol.clone(),rules:Some(req.rules),last_candle:last,executions:0,message:"Waiting for the next closed candle".into()};
+    let baseline = e.account(e.market.selection.source).session_value(&e.market.selection.symbol);
+    e.automation=Automation{running:true,baseline,loss_limit:req.loss_limit,session_pnl:Decimal::ZERO,generation:req.generation,market:e.market.selection.symbol.clone(),rules:Some(req.rules),last_candle:last,executions:0,message:"Waiting for the next closed candle".into()};
     Ok(Json(e.automation.clone()))
 }
 async fn stop_automation(State(app):State<App>,headers:HeaderMap)->Result<Json<Automation>,ApiError>{
@@ -166,12 +199,15 @@ async fn automation_loop(app:App){
             if !e.automation.running{continue;}
             if !e.market.fresh(){e.automation.message="Paused: waiting for fresh market data".into();continue;}
             if e.market.generation!=e.automation.generation{e.automation.stop("Market changed");continue;}
+            let value = e.account(e.market.selection.source).session_value(&e.market.selection.symbol);
+            if e.automation.check_loss(value) {continue;}
+            if e.automation.message.starts_with("Paused") { e.automation.message="Waiting for the next closed candle".into(); }
             let Some(last)=e.market.candles.iter().rev().find(|c|c.closed).copied() else{continue};
             if e.automation.last_candle.is_some_and(|t|t>=last.time){continue;}
             e.automation.last_candle=Some(last.time);
             let rules=e.automation.rules.clone().expect("running strategy");
             let source=e.market.selection.source;let symbol=e.market.selection.symbol.clone();
-            let acct=e.account(source);let position=acct.view().positions.get(&symbol).cloned();
+            let acct=e.account(source);let position=acct.position(&symbol);
             let quantity=position.as_ref().map(|p|p.quantity).unwrap_or_default();
             let signal=research::latest_signal(&e.market.candles,&rules);
             let pnl_pct=position.as_ref().and_then(|p|{
@@ -206,20 +242,34 @@ async fn market_screener(State(app):State<App>)->Json<screener::View>{
     let mut cache=app.screener.lock().await;
     Json(cache.read(&app.client).await)
 }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let result = run();
+    #[cfg(all(windows, feature = "desktop"))]
+    if let Err(ref error) = result {
+        desktop::show_error(&error.to_string());
+    }
+    result
+}
+
 #[tokio::main]
-async fn main() -> Result<(),Box<dyn std::error::Error>> {
-    let selection=Selection::default();
+async fn run() -> Result<(),Box<dyn std::error::Error>> {
+    let mut selection=Selection::default();
+    if std::env::args().any(|arg| arg == "--demo") { selection.source = Source::Demo; }
     let store=storage::Store::open()?;
     let demo=store.load(Source::Demo).map_err(std::io::Error::other)?;
     let binance=store.load(Source::Binance).map_err(std::io::Error::other)?;
     println!("Paper data: {}",store.directory().display());
     let engine=Arc::new(Mutex::new(Engine::new(selection.clone(),demo,binance)));
-    let(config,rx)=watch::channel((selection,1));
+    let generation = engine.lock().expect("engine lock").market.generation;
+    let(config,rx)=watch::channel((selection,generation));
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8765").await?;
     tokio::spawn(market::run(engine.clone(),rx));
     let state=App{engine,config,store,execution:Arc::new(AsyncMutex::new(())),
         screener:Arc::new(AsyncMutex::new(screener::Cache::default())),client:reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build()?};
-    tokio::spawn(automation_loop(state.clone()));
+    #[cfg(all(windows, feature = "desktop"))]
+    let data_dir = state.store.directory().to_owned();
+    let shutdown_state = state.clone();
+    let automation_task = tokio::spawn(automation_loop(state.clone()));
     let app=Router::new().route("/",get(index)).route("/style.css",get(css)).route("/app.js",get(js))
         .route("/api/state",get(snapshot)).route("/api/select",post(select_market))
         .route("/api/paper/orders",post(paper_order)).route("/api/paper/max",post(max_order))
@@ -228,6 +278,22 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/screener",get(market_screener))
         .layer(middleware::from_fn(loopback)).with_state(state);
     println!("Trading Terminal | http://127.0.0.1:8765 | paper trading only");
-    axum::serve(listener,app).with_graceful_shutdown(async { let _=tokio::signal::ctrl_c().await; }).await?;
+    let (close, closing) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).with_graceful_shutdown(async { let _ = closing.await; }).await
+    });
+    #[cfg(all(windows, feature = "desktop"))]
+    let window = desktop::run(&data_dir);
+    #[cfg(not(all(windows, feature = "desktop")))]
+    tokio::signal::ctrl_c().await?;
+    let _ = close.send(());
+    // Let a pending simulated fill finish its durable write before shutting down.
+    {
+        let _gate = shutdown_state.execution.lock().await;
+        automation_task.abort();
+    }
+    server.await??;
+    #[cfg(all(windows, feature = "desktop"))]
+    window?;
     Ok(())
 }

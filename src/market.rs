@@ -78,6 +78,7 @@ pub struct Market {
     pub selection: Selection,
     pub generation: u64,
     pub candles: Vec<Candle>,
+    pub history_revision: u64,
     pub book: Book,
     pub trades: Vec<Trade>,
     pub status: &'static str,
@@ -91,7 +92,7 @@ pub struct Market {
 }
 impl Market {
     pub fn new(selection: Selection, generation: u64) -> Self {
-        Self { selection, generation, candles: vec![], book: Book::default(), trades: vec![],
+        Self { selection, generation, history_revision: 0, candles: vec![], book: Book::default(), trades: vec![],
             status: "connecting", detail: "Starting market feed".into(), local_us: 0,
             last_update_ms: None, last_book: None, last_book_id: None }
     }
@@ -105,8 +106,17 @@ impl Market {
         self.last_book = None;
         self.last_book_id = None;
     }
+    // The UI may reuse all bars except the current one while this revision matches.
+    // New buckets, REST reloads and corrections to previous bars invalidate the prefix.
+    fn load_history(&mut self, candles: Vec<Candle>) {
+        self.candles = candles;
+        self.history_revision += 1;
+    }
     fn insert_candle(&mut self, c: Candle) {
         if !c.valid() { return; }
+        if self.candles.last().map(|x| x.time) != Some(c.time) {
+            self.history_revision += 1;
+        }
         match self.candles.binary_search_by_key(&c.time, |x| x.time) {
             Ok(i) => {
                 // Ignore late updates that would reopen a final candle.
@@ -190,7 +200,7 @@ async fn demo(shared: Shared, sel: Selection, generation: u64) {
             high:open.max(price)+range, low:open.min(price)-range, volume: 2.0+rng.next()*40.0,
             closed:i+1<MAX_CANDLES });
     }
-    update(&shared, generation, |m| { m.candles = candles; });
+    update(&shared, generation, |m| { m.load_history(candles); });
     let mut id = 0;
     loop {
         let start = Instant::now();
@@ -272,7 +282,7 @@ async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, clie
     if candles.is_empty() { return Err("No valid historical candles".into()); }
     // Conservatively exclude the most recent REST bar from research until WS confirms closure.
     if let Some(last) = candles.last_mut() { last.closed = false; }
-    update(shared, generation, |m| { m.candles = candles; m.trades.clear(); });
+    update(shared, generation, |m| { m.load_history(candles); m.trades.clear(); });
     let symbol = sel.symbol.to_ascii_lowercase();
     let url = format!("wss://data-stream.binance.vision/stream?streams={symbol}@depth20@100ms/{symbol}@trade/{symbol}@kline_{}",sel.interval);
     let (mut socket, _) = timeout(Duration::from_secs(15),connect_async(url))
@@ -384,5 +394,23 @@ mod tests {
         apply_message(&mut m,"btcusdt@kline_5m",&json!({"k":{"t":100,"o":"99","h":"102","l":"98","c":"101","v":"12.1","x":true}}));
         assert_eq!(m.candles.len(),1);
         assert!(m.candles[0].closed);
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    #[test]
+    fn corrections_rollovers_and_reseeds_invalidate_cached_bars() {
+        let mut m = Market::new(Selection::default(), 1);
+        let bar = Candle {time:1,open:1.,close:1.,low:1.,high:2.,volume:1.,closed:false};
+        m.load_history(vec![bar]);
+        m.insert_candle(Candle{close:2., ..bar});
+        assert_eq!(m.history_revision, 1);
+        m.insert_candle(Candle{time:2, ..bar});
+        m.insert_candle(Candle{closed:true, ..bar});
+        assert_eq!(m.history_revision, 3);
+        m.load_history(vec![bar]);
+        assert_eq!(m.history_revision, 4);
     }
 }
