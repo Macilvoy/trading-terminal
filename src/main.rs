@@ -3,6 +3,7 @@
 #[cfg(all(windows, feature = "desktop"))]
 mod desktop;
 mod market;
+mod depth;
 mod paper;
 mod research;
 mod storage;

@@ -10,10 +10,16 @@
 - Four long-only strategy families, CSV export, fixed-grid parameter comparisons and held-out evaluation. One optional paper runner with stale-data protection, session loss guard and manual stop.
 - Offline unit, HTTP integration, desktop lifecycle and browser acceptance checks. No recurring CI workflow on main.
 
+## Data fidelity — differential order book
+
+- Reconcile a bounded public REST snapshot and incremental WebSocket updates, rejecting gaps and stale data.
+- Verify reconciliation and reconnection using a deterministic local exchange fixture.
+- Benchmark differential depth processing separately from network transit and rendering.
+
 ## Next — data fidelity and reliability
 
 - Add exchange instrument metadata, precision and quantity filters, then test against saved public fixtures.
-- Reconcile incremental depth with snapshots and detect missing candles. Test reconnect gaps and feed overload.
+- Detect missing candles and repair history after reconnects. Validate sustained feed load.
 - Keep independent position marks for inactive instruments. Add a configurable watchlist, paper balance settings and ledger backup/recovery.
 - Measure release builds with realistic traffic. Separate feed parse, lock wait, strategy processing, persistence and screen-update timing.
 

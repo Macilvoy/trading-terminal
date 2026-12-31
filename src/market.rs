@@ -1,5 +1,6 @@
 //! Source adapters and bounded public-market state. No private exchange API.
 use futures_util::{SinkExt, StreamExt};
+use crate::depth::{DepthBook, DepthUpdate, SNAPSHOT_LIMIT};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -139,7 +140,7 @@ impl Market {
         self.last_book_id = Some(id);
         self.last_book = Some(Instant::now());
         self.status = "ready";
-        self.detail = match self.selection.source { Source::Demo => "Synthetic market", Source::Binance => "Public Binance spot data" }.into();
+        self.detail = match self.selection.source { Source::Demo => "Synthetic market", Source::Binance => "Binance spot · synchronized depth" }.into();
     }
     fn push_trade(&mut self, trade: Trade) {
         if trade.price <= Decimal::ZERO || trade.quantity <= Decimal::ZERO { return; }
@@ -236,6 +237,7 @@ fn number(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str()?.parse().ok()).filter(|x| x.is_finite())
 }
 fn decimal(v: &Value) -> Option<Decimal> { Decimal::from_str(v.as_str()?).ok() }
+#[cfg(test)]
 fn levels(v: &Value) -> Option<Vec<Level>> {
     v.as_array()?.iter().take(20).map(|row| Some(Level { price:decimal(row.get(0)?)?, quantity:decimal(row.get(1)?)? })).collect()
 }
@@ -252,11 +254,14 @@ fn stream_candle(v: &Value) -> Option<Candle> {
 fn apply_message(m: &mut Market, stream: &str, data: &Value) {
     let Some((symbol, channel)) = stream.split_once('@') else { return };
     if !symbol.eq_ignore_ascii_case(&m.selection.symbol) { return; }
+    #[cfg(test)]
     if channel == "depth20@100ms" {
         if let (Some(bids), Some(asks), Some(id)) = (levels(&data["bids"]), levels(&data["asks"]), data["lastUpdateId"].as_u64()) {
             m.replace_book(Book { bids, asks }, id);
         } else { m.invalidate_book(); }
-    } else if channel == "trade" {
+        return;
+    }
+    if channel == "trade" {
         if let (Some(price), Some(quantity), Some(time), Some(sell)) = (decimal(&data["p"]),decimal(&data["q"]),data["T"].as_u64(),data["m"].as_bool()) {
             m.push_trade(Trade { price, quantity, time, sell });
         }
@@ -264,8 +269,36 @@ fn apply_message(m: &mut Market, stream: &str, data: &Value) {
         if let Some(c) = stream_candle(&data["k"]) { m.insert_candle(c); }
     }
 }
-async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client) -> Result<(), String> {
-    let response = client.get("https://data-api.binance.vision/api/v3/klines")
+// Buffer depth events while the public REST request is in flight. Never
+// publish the snapshot until a contiguous WebSocket update has bridged it.
+const MAX_PENDING_DEPTH: usize = 512;
+const MAX_PENDING_CHANGES: usize = 100_000;
+
+async fn depth_snapshot(client: &reqwest::Client, rest: &str, symbol: &str) -> Result<DepthBook, (String, Option<Duration>)> {
+    let limit = SNAPSHOT_LIMIT.to_string();
+    let response = client.get(format!("{rest}/api/v3/depth"))
+        .query(&[("symbol",symbol),("limit",limit.as_str())])
+        .send().await.map_err(|e| (format!("Depth snapshot: {e}"), None))?;
+    if matches!(response.status().as_u16(),418 | 429) {
+        let seconds=response.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(120).max(60);
+        return Err((format!("Depth snapshot rate limited; retrying after {seconds}s"), Some(Duration::from_secs(seconds))));
+    }
+    let value = response.error_for_status().map_err(|e| (format!("Depth snapshot: {e}"),None))?
+        .json::<Value>().await.map_err(|e| (format!("Depth snapshot response: {e}"),None))?;
+    DepthBook::from_snapshot(&value).map_err(|e| (e,None))
+}
+
+async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str) -> Result<(), String> {
+    let result = binance_session_inner(shared,sel,generation,client,rest,websocket).await;
+    if let Err(ref error) = result {
+        update(shared,generation,|m|m.disconnect(error.clone()));
+    }
+    result
+}
+
+async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str) -> Result<(), String> {
+    let response = client.get(format!("{rest}/api/v3/klines"))
         .query(&[("symbol", sel.symbol.as_str()), ("interval",sel.interval.as_str()), ("limit","1000")])
         .send().await.map_err(|e| format!("History: {e}"))?;
     // Respect exchange throttling instead of hammering the endpoint.
@@ -284,37 +317,102 @@ async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, clie
     if let Some(last) = candles.last_mut() { last.closed = false; }
     update(shared, generation, |m| { m.load_history(candles); m.trades.clear(); });
     let symbol = sel.symbol.to_ascii_lowercase();
-    let url = format!("wss://data-stream.binance.vision/stream?streams={symbol}@depth20@100ms/{symbol}@trade/{symbol}@kline_{}",sel.interval);
+    let url = format!("{websocket}/stream?streams={symbol}@depth@100ms/{symbol}@trade/{symbol}@kline_{}",sel.interval);
     let (mut socket, _) = timeout(Duration::from_secs(15),connect_async(url))
         .await.map_err(|_| "WebSocket connection timeout".to_string())?
         .map_err(|e| format!("WebSocket: {e}"))?;
+    update(shared, generation, |m| {
+        m.status = "syncing";
+        m.detail = "Waiting for differential depth and snapshot".into();
+    });
+    let mut book: Option<DepthBook> = None;
+    let mut pending: Vec<(DepthUpdate, Instant)> = Vec::new();
+    let mut pending_changes = 0_usize;
+    let snapshot = depth_snapshot(client, rest, &sel.symbol);
+    tokio::pin!(snapshot);
     loop {
-        let frame = timeout(Duration::from_secs(15),socket.next()).await.map_err(|_| "WebSocket idle timeout".to_string())?
-            .ok_or("WebSocket closed")?.map_err(|e| format!("WebSocket: {e}"))?;
-        let start = Instant::now();
-        match frame {
-            Message::Ping(payload) => socket.send(Message::Pong(payload)).await.map_err(|e| format!("Pong: {e}"))?,
-            Message::Close(_) => return Err("Exchange closed the connection".into()),
-            Message::Text(text) => {
-                let Ok(v) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-                let Some(stream) = v["stream"].as_str() else { continue };
-                update(shared, generation, |m| {
-                    apply_message(m, stream, &v["data"]);
-                    m.last_update_ms = Some(now_ms());
-                    m.local_us = start.elapsed().as_micros() as u64;
-                });
+        tokio::select! {
+            result = &mut snapshot, if book.is_none() && !pending.is_empty() => {
+                let mut reconciled = match result {
+                    Ok(b) => b,
+                    Err((message, cooldown)) => {
+                        update(shared,generation,|m|m.disconnect(message.clone()));
+                        drop(socket);
+                        if let Some(delay) = cooldown { sleep(delay).await; }
+                        return Err(message);
+                    }
+                };
+                let start = Instant::now();
+                let mut latest = None;
+                // Only publish after the entire buffered sequence has passed validation.
+                for (event, received) in pending.drain(..) {
+                    if let Some((id, view)) = reconciled.apply(event)? {
+                        latest = Some((id, view, received));
+                    }
+                }
+                if let Some((id, view, received)) = latest {
+                    if received.elapsed() <= FRESHNESS {
+                        update(shared, generation, |m| {
+                            m.replace_book(view,id);
+                            m.last_update_ms = Some(now_ms());
+                            m.local_us = start.elapsed().as_micros() as u64;
+                        });
+                    }
+                }
+                book = Some(reconciled);
             }
-            _ => {}
+            frame = timeout(Duration::from_secs(15),socket.next()) => {
+                let frame = frame.map_err(|_| "WebSocket idle timeout".to_string())?
+                    .ok_or("WebSocket closed")?.map_err(|e| format!("WebSocket: {e}"))?;
+                let start = Instant::now();
+                match frame {
+                    Message::Ping(payload) => socket.send(Message::Pong(payload)).await.map_err(|e| format!("Pong: {e}"))?,
+                    Message::Close(_) => return Err("Exchange closed the connection".into()),
+                    Message::Text(text) => {
+                        // Malformed combined frames cannot safely be assumed to be non-depth messages.
+                        let v = serde_json::from_str::<Value>(text.as_str()).map_err(|e|format!("Invalid market frame: {e}"))?;
+                        let stream = v["stream"].as_str().ok_or("Missing market stream")?;
+                        let (pair,channel) = stream.split_once('@').ok_or("Invalid market stream")?;
+                        if !pair.eq_ignore_ascii_case(&sel.symbol) { return Err("Unexpected stream symbol".into()); }
+                        if channel == "depth@100ms" {
+                            let event = DepthUpdate::parse(&v["data"],&sel.symbol)?;
+                            if let Some(local) = book.as_mut() {
+                                if let Some((id, view)) = local.apply(event)? {
+                                    update(shared,generation,|m| {
+                                        m.replace_book(view,id);
+                                        m.last_update_ms = Some(now_ms());
+                                        m.local_us = start.elapsed().as_micros() as u64;
+                                    });
+                                }
+                            } else {
+                                pending_changes += event.changes();
+                                if pending.len() >= MAX_PENDING_DEPTH || pending_changes > MAX_PENDING_CHANGES {
+                                    return Err("Depth synchronization buffer exceeded".into());
+                                }
+                                pending.push((event,start));
+                            }
+                        } else {
+                            update(shared, generation, |m| {
+                                apply_message(m, stream, &v["data"]);
+                                m.last_update_ms = Some(now_ms());
+                                m.local_us = start.elapsed().as_micros() as u64;
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
+
 async fn binance(shared: Shared, sel: Selection, generation: u64) {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(12)).build().expect("HTTP client");
     let mut delay = 2;
     loop {
         let began = Instant::now();
-        let error = binance_session(&shared, &sel, generation, &client).await.err().unwrap_or_else(||"Feed ended".into());
-        update(&shared, generation, |m| m.disconnect(error));
+        let _ = binance_session(&shared, &sel, generation, &client,
+            "https://data-api.binance.vision", "wss://data-stream.binance.vision").await;
         if began.elapsed() > Duration::from_secs(60) { delay = 2; }
         sleep(Duration::from_secs(delay)).await;
         delay = (delay*2).min(60);
@@ -412,5 +510,88 @@ mod revision_tests {
         assert_eq!(m.history_revision, 3);
         m.load_history(vec![bar]);
         assert_eq!(m.history_revision, 4);
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+    use axum::{routing::get,Json,Router};
+    use serde_json::json;
+    use tokio::sync::Notify;
+
+    async fn until(mut condition: impl FnMut() -> bool) {
+        timeout(Duration::from_secs(5), async {
+            while !condition() { sleep(Duration::from_millis(5)).await; }
+        }).await.expect("fixture condition timed out");
+    }
+    fn packet(first:u64,last:u64,bids:Value,asks:Value) -> Message {
+        Message::Text(json!({
+            "stream":"btcusdt@depth@100ms",
+            "data":{"e":"depthUpdate","s":"BTCUSDT","U":first,"u":last,"b":bids,"a":asks}
+        }).to_string().into())
+    }
+
+    #[tokio::test]
+    async fn websocket_snapshot_bridge_and_gap_disable_execution_until_resync() {
+        let selection=Selection::default();
+        let shared=Arc::new(Mutex::new(crate::Engine::new(selection.clone(),Default::default(),Default::default())));
+        let generation=shared.lock().unwrap().market.generation;
+        let snapshot_requested=Arc::new(Notify::new());
+        let release_snapshot=Arc::new(Notify::new());
+        let rest_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest=format!("http://{}",rest_listener.local_addr().unwrap());
+        let rest_router=Router::new()
+            .route("/api/v3/klines",get(||async {
+                Json(json!([[0,"100","101","99","100","5",60000]]))
+            }))
+            .route("/api/v3/depth",get({
+                let requested=snapshot_requested.clone();
+                let release=release_snapshot.clone();
+                move || {
+                    let requested=requested.clone();
+                    let release=release.clone();
+                    async move {
+                        requested.notify_one();
+                        release.notified().await;
+                        Json(json!({"lastUpdateId":100,"bids":[["99","5"]],"asks":[["101","4"]]}))
+                    }
+                }
+            }));
+        let rest_task=tokio::spawn(async move { axum::serve(rest_listener,rest_router).await.unwrap(); });
+        let ws_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_base=format!("ws://{}",ws_listener.local_addr().unwrap());
+
+        for _ in 0..2 {
+            let engine=shared.clone();
+            let sel=selection.clone();
+            let rest=rest.clone();
+            let ws_base=ws_base.clone();
+            let task=tokio::spawn(async move {
+                binance_session(&engine,&sel,generation,&reqwest::Client::new(),&rest,&ws_base).await
+            });
+            let (stream,_)=timeout(Duration::from_secs(5),ws_listener.accept()).await.unwrap().unwrap();
+            let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.send(packet(98,99,json!([["99","999"]]),json!([]))).await.unwrap();
+            timeout(Duration::from_secs(5),snapshot_requested.notified()).await.unwrap();
+            assert!(!shared.lock().unwrap().market.fresh());
+            socket.send(packet(100,102,json!([["99","7"]]),json!([]))).await.unwrap();
+            release_snapshot.notify_one();
+            until(||shared.lock().unwrap().market.fresh()).await;
+            {
+                let engine=shared.lock().unwrap();
+                assert_eq!(engine.market.last_book_id,Some(102));
+                assert_eq!(engine.market.book.bids[0].quantity,Decimal::from(7));
+            }
+            // The missing ID 103 must cause the feed to invalidate the book.
+            socket.send(packet(104,105,json!([["99","500"]]),json!([]))).await.unwrap();
+            let message=timeout(Duration::from_secs(5),task).await.unwrap().unwrap().unwrap_err();
+            assert!(message.contains("gap"));
+            let engine=shared.lock().unwrap();
+            assert!(!engine.market.fresh());
+            assert!(engine.market.book.bids.is_empty());
+            assert_eq!(engine.market.selection.source,Source::Binance);
+        }
+        rest_task.abort();
     }
 }

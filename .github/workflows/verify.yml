@@ -1,0 +1,20 @@
+name: Depth synchronization validation
+on:
+  push:
+    branches: [verify/depth-sync-03]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 16
+    if: github.event.repository.private == false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --all-features
+      - run: cargo build --locked
+      - run: python tests/engine_smoke.py target/debug/trading-terminal.exe
+      - run: node --test tests/ui_logic.test.cjs
+      - run: cargo test --locked --release benchmark_diff_depth -- --ignored --nocapture

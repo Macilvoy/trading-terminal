@@ -4,6 +4,10 @@ A local Rust application for watching public Binance Spot markets, placing **sim
 
 ## Launch on Windows
 
+**Using the Windows x64 ZIP** — Extract the folder and double-click `trading-terminal.exe`. This unsigned portable build requires the Microsoft Edge WebView2 Runtime. You can skip the compiler setup below.
+
+### Build from source
+
 Install [stable Rust for MSVC](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. The desktop window also requires the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Only the first build and dependency updates need to download Rust packages. Node and Python are optional test tools.
 
 From an existing checkout, close any running copy, open PowerShell in the repository and run
@@ -28,7 +32,7 @@ Only one process can use port 8765 at a time. Opening another tab connects to th
 3. Choose **Buy** and enter the quantity in base units, such as BTC. **Max** fills the highest permitted quantity. The 25%, 50% and 75% buttons are fractions of that maximum. Preview the value, assumed fee and estimated cost, then click **Simulate buy**. Use **Sell** the same way.
 4. Review **Positions** and **Fill history**. A sale is limited to holdings. A large position may require several sales. A market switch does not sell it.
 
-Each account starts at 10,000 virtual USDT. The simulator uses a 0.10% fee, a 2,500 USDT per-order cap before fees, up to eight quantity decimals and the visible 20 levels per side. Automatically sized orders may shrink if the book moves, never increase above the displayed size. Editing the quantity restores exact-size behavior. Stale or invalid books disable orders. A snapshot can only be consumed once per account.
+Each account starts at 10,000 virtual USDT. The simulator uses a 0.10% fee, a 2,500 USDT per-order cap before fees, up to eight quantity decimals and the best 20 known levels per side. Automatically sized orders may shrink if the book moves, never increase above the displayed size. Editing the quantity restores exact-size behavior. Stale or invalid books disable orders. A snapshot can only be consumed once per account.
 
 ## Charts and research
 
@@ -45,6 +49,6 @@ Manual orders are disabled while a strategy runs. Stop it from any page. Switchi
 
 Separate paper ledgers in `%LOCALAPPDATA%\TradingTerminal` retain balances, positions, cumulative fees, realized P&L and the last 200 fills per source. Set `TRADING_TERMINAL_DATA_DIR` to override the directory. A corrupted file causes a startup error. Back up the file before any manual recovery. Chart drawings, replay state, research results and selection are session-only.
 
-Inactive positions use their last observed marks. History is limited to 1,000 candles. Partial depth does not model queue position, network latency, exchange filters or actual liquidity at order arrival. Simulated returns do not predict real trading results. The local frame timer excludes network and rendering time.
+Inactive positions use their last observed marks. History is limited to 1,000 candles. The Binance feed reconciles incremental depth with a public REST snapshot. It detects missing update IDs and disables orders during resynchronization. The paper execution window is still limited to the best 20 known levels per side. This cannot model queue position, network latency, exchange filters or actual liquidity at order arrival. Simulated returns do not predict real trading results. The local frame timer excludes network and rendering time.
 
 [Architecture and tests](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Binance market-data-only endpoints](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/market_data_only.md)
