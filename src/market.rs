@@ -8,8 +8,11 @@ use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 pub const SYMBOLS: &[&str] = &["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"];
+pub fn valid_symbol(symbol:&str)->bool {
+    (5..=24).contains(&symbol.len()) && symbol.ends_with("USDT") && symbol.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit())
+}
 pub const INTERVALS: &[&str] = &["1m", "5m", "15m", "1h", "4h", "1d"];
-pub const MAX_CANDLES: usize = 300;
+pub const MAX_CANDLES: usize = 1000;
 pub const FRESHNESS: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +32,7 @@ impl Default for Selection {
 }
 impl Selection {
     pub fn valid(&self) -> bool {
-        SYMBOLS.contains(&self.symbol.as_str()) && INTERVALS.contains(&self.interval.as_str())
+        (match self.source { Source::Demo=>SYMBOLS.contains(&self.symbol.as_str()),Source::Binance=>valid_symbol(&self.symbol) }) && INTERVALS.contains(&self.interval.as_str())
     }
 }
 
@@ -253,7 +256,7 @@ fn apply_message(m: &mut Market, stream: &str, data: &Value) {
 }
 async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client) -> Result<(), String> {
     let response = client.get("https://data-api.binance.vision/api/v3/klines")
-        .query(&[("symbol", sel.symbol.as_str()), ("interval",sel.interval.as_str()), ("limit","300")])
+        .query(&[("symbol", sel.symbol.as_str()), ("interval",sel.interval.as_str()), ("limit","1000")])
         .send().await.map_err(|e| format!("History: {e}"))?;
     // Respect exchange throttling instead of hammering the endpoint.
     if response.status().as_u16() == 429 || response.status().as_u16() == 418 {

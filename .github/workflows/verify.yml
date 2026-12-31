@@ -1,0 +1,21 @@
+name: Windows validation
+on:
+  push:
+    branches: [verify/windows-terminal-02]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 16
+    if: github.event.repository.private == false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --all-features
+      - run: node --test tests/ui_logic.test.cjs
+      - run: python -m pip install playwright
+      - run: python tests/ui_contract.py
+        env:
+          CHROMIUM_PATH: 'C:\Program Files\Google\Chrome\Application\chrome.exe'

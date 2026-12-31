@@ -1,6 +1,6 @@
-//! A local, in-memory spot simulator; no exchange credentials or order endpoints.
+//! A local spot simulator; no exchange credentials or order endpoints.
 use crate::market::{Book, Level, now_ms};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -12,14 +12,14 @@ pub const MAX_QUANTITY: i64 = 1_000_000;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all="snake_case")]
 pub enum Side { Buy, Sell }
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Position {
     pub quantity: Decimal,
     pub cost: Decimal, // remaining cost basis, including buy fees
     pub mark: Decimal,
     pub mark_time: u64,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fill {
     pub id:u64, pub time:u64, pub symbol:String, pub side:Side,
     pub quantity:Decimal, pub price:Decimal, pub notional:Decimal,
@@ -34,7 +34,7 @@ pub struct AccountView {
     pub positions: BTreeMap<String,Position>,
     pub fills: Vec<Fill>,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     cash:Decimal,
     realized:Decimal,
@@ -42,6 +42,7 @@ pub struct Account {
     positions:BTreeMap<String,Position>,
     fills:Vec<Fill>,
     next_id:u64,
+    #[serde(skip)]
     last_book:Option<(u64,u64)>, // (selection generation, snapshot id)
 }
 impl Default for Account {
@@ -57,6 +58,29 @@ impl Account {
     pub fn view(&self)->AccountView {
         AccountView { cash:self.cash, equity:self.cash+self.positions.values().map(|p|p.quantity*p.mark).sum::<Decimal>(),
             realized:self.realized, fees:self.fees, positions:self.positions.clone(), fills:self.fills.clone() }
+    }
+    pub fn quantity(&self,symbol:&str)->Decimal {
+        self.positions.get(symbol).map(|p|p.quantity).unwrap_or_default()
+    }
+    pub fn max_quantity(&self,symbol:&str,side:Side,book:&Book)->Decimal {
+        if !book.valid() { return Decimal::ZERO; }
+        let levels=match side { Side::Buy=>&book.asks, Side::Sell=>&book.bids };
+        let visible=levels.iter().map(|l|l.quantity).sum::<Decimal>();
+        let mut upper=visible.min(Decimal::from(MAX_QUANTITY));
+        if side==Side::Sell { upper=upper.min(self.quantity(symbol)); }
+        let mut lo=0_i64;
+        let mut hi=(upper*Decimal::from(100_000_000_i64)).floor().to_i64().unwrap_or(0);
+        while lo<hi {
+            let mid=lo+(hi-lo+1)/2;
+            let q=Decimal::new(mid,8);
+            let allowed=walk_book(q,levels).is_ok_and(|cost| {
+                cost<=Decimal::from(MAX_ORDER_NOTIONAL)
+                    && (side==Side::Sell || cost+(cost*Decimal::new(FEE_BPS,4)).round_dp(8)<=self.cash)
+            });
+            if allowed { lo=mid; } else { hi=mid-1; }
+        }
+        let q=Decimal::new(lo,8);
+        if q>Decimal::ZERO && walk_book(q,levels).is_ok_and(|cost|cost>Decimal::ZERO) { q.normalize() } else { Decimal::ZERO }
     }
     pub fn execute(&mut self, symbol:&str, side:Side, quantity:Decimal, book:&Book, book_key:(u64,u64)) -> Result<Fill,String> {
         if quantity <= Decimal::ZERO || quantity > Decimal::from(MAX_QUANTITY) || quantity.scale() > 8 {
@@ -130,6 +154,21 @@ mod tests {
         let s=a.execute("BTCUSDT",Side::Sell,d(3),&b,(1,2)).unwrap();
         assert_eq!(s.realized,Decimal::new(-7601,3));
         assert!(a.view().positions.is_empty());
+    }
+    #[test] fn max_quantity_respects_balance_depth_fee_cap_and_holdings() {
+        let mut a=Account::default(); let b=book();
+        assert_eq!(a.max_quantity("BTCUSDT",Side::Sell,&b),Decimal::ZERO);
+        let max=a.max_quantity("BTCUSDT",Side::Buy,&b);
+        assert_eq!(max,d(22)); // total visible depth is below the notional limit
+        a.execute("BTCUSDT",Side::Buy,max,&b,(1,1)).unwrap();
+        assert_eq!(a.max_quantity("BTCUSDT",Side::Sell,&b),d(20)); // visible bids cap the sale
+        let mut low=Account::default(); low.cash=d(101);
+        let q=low.max_quantity("BTCUSDT",Side::Buy,&b);
+        assert!(q<d(1) && q>Decimal::ZERO);
+        low.execute("BTCUSDT",Side::Buy,q,&b,(1,1)).unwrap();
+        assert!(low.cash>=Decimal::ZERO);
+        let rich=Book{asks:vec![Level{price:d(100),quantity:d(100)}],bids:vec![Level{price:d(99),quantity:d(100)}]};
+        assert_eq!(Account::default().max_quantity("BTCUSDT",Side::Buy,&rich),d(25));
     }
     #[test] fn bad_orders_are_atomic() {
         let mut a=Account::default();
