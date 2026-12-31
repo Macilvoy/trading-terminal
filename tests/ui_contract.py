@@ -102,11 +102,14 @@ def main():
                 page.set_viewport_size({"width":width,"height":height})
                 assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth"),width
                 assert page.locator("#chart").bounding_box()["height"]>195,width
+                assert page.locator("#orderAsset").evaluate("x=>x.offsetHeight<=parseFloat(getComputedStyle(x).lineHeight)+1 && x.scrollWidth<=x.clientWidth"),width
                 if width>=1024:
                     box=page.locator("#submitOrder").bounding_box()
                     assert box["y"]+box["height"]<=height,(width,box)
                 for panel in ["#orderPanel","#bookPanel","#chartPanel"]:
                     assert page.locator(panel).evaluate("x=>x.scrollWidth<=x.clientWidth+1 && x.scrollHeight<=x.clientHeight+1"),(width,panel)
+                if os.environ.get("TERMINAL_SCREENSHOT") and width in (1366,390):
+                    page.screenshot(path=f"layout-{width}.png",full_page=True)
             page.set_viewport_size({"width":1366,"height":768})
             page.locator("#showTape").click()
             assert page.locator("#marketTrades").is_visible()
@@ -129,6 +132,7 @@ def main():
             page.wait_for_function("document.querySelector('#quantity').value==='0.01'")
             page.locator("#buySide").click()
             page.locator('[data-page="automation"]').click()
+            if os.environ.get("TERMINAL_SCREENSHOT"):page.screenshot(path="layout-strategies.png",full_page=True)
             page.locator("#startAuto").click()
             page.locator("#autoBanner").wait_for(state="visible")
             page.locator('[data-page="market"]').click()
@@ -164,6 +168,7 @@ def main():
             page.locator("#runTest").click()
             page.wait_for_function("document.getElementById('researchStatus').textContent.includes('Evaluated')")
             assert "10,234.00" in page.locator("#researchMetrics").inner_text()
+            if os.environ.get("TERMINAL_SCREENSHOT"):page.screenshot(path="layout-research.png",full_page=True)
             page.locator("#fast").fill("40")
             page.locator("#runTest").click()
             page.wait_for_function("document.getElementById('researchStatus').textContent.includes('Invalid')")

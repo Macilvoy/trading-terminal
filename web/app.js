@@ -9,8 +9,17 @@ let chartMode='candles', showSma=true, showEma=false, showVolume=true, visibleCo
 let busyMax=false,busyAuto=false,showBoll=false,showVwap=false,oscMode='',levels=[],levelMode=false,axis=null;
 let replay=null,screenData=null,screenBusy=false,screenRequested=0,optimized=null;
 let sizeVersion=0, maxInput=null, fullChart=false, tradesView=false, cachedFills=null;
-const fmt=(n,d=2)=>Number.isFinite(Number(n))?Number(n).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}):'—';
-const raw=(n,d=6)=>Number.isFinite(Number(n))?Number(n).toLocaleString('en-US',{maximumFractionDigits:d}):'—';
+// Reuse locale formatters across book rows and pointer redraws.
+const formatters=new Map();
+function numeric(value,min,max){
+  const n=Number(value);
+  if(!Number.isFinite(n))return '—';
+  const key=min*10+max;
+  if(!formatters.has(key))formatters.set(key,new Intl.NumberFormat('en-US',{minimumFractionDigits:min,maximumFractionDigits:max}));
+  return formatters.get(key).format(n);
+}
+const fmt=(n,d=2)=>numeric(n,d,d);
+const raw=(n,d=6)=>numeric(n,0,d);
 const priceFmt=n=>{
   const v=Math.abs(Number(n));
   return fmt(n,v>0&&v<1?Math.min(8,Math.max(4,4-Math.floor(Math.log10(v)))):v<10?4:2);
@@ -118,7 +127,7 @@ function renderControls(){
   }
   $('source').value=selected.source;set('symbolTitle',asset(selected.symbol));const code=asset(selected.symbol);
   $('assetIcon').dataset.asset=code;set('assetIcon',code==='BTC'?'₿':code.slice(0,3));set('sizeHeading','Size ('+code+')');
-  set('orderAsset',asset(selected.symbol));set('chartLabel',asset(selected.symbol)+' / USDT · '+selected.interval);
+  set('orderAsset',asset(selected.symbol));$('orderAsset').title=code;set('chartLabel',asset(selected.symbol)+' / USDT · '+selected.interval);
   set('sourceDescription',selected.source==='demo'?'Synthetic demo':'Binance spot');
   set('accountMode',selected.source==='demo'?'DEMO ACCOUNT':'BINANCE PAPER');
   set('researchMarket',selected.symbol+' · '+selected.interval);

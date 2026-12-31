@@ -63,3 +63,5 @@ The engine test exercises the actual binary, including restarting it and verifyi
 For a manual live check, start without --demo, verify **Binance connected**, watch the book and trades change, select a different interval, then interrupt the network and confirm that paper orders disable. Reconnect and verify history reload. This check depends on the machine and network used.
 
 For a local microbenchmark, run `cargo test --release benchmark_partial_depth -- --ignored --nocapture`. This times synthetic single-level JSON parsing and book replacement. It cannot measure Binance round trips, chart display latency, or full simulated execution. The UI's local frame timer similarly excludes transit and rendering. Report the build, machine, workload and percentile distribution with any performance claims.
+
+For JavaScript-only profiling, set `$env:TERMINAL_UI_BENCH='1'` before running the Node tests. This adds 40 warm-up passes and 200 measured updates using 1,000 candles and 40 book levels with a stub DOM and no real drawing. Use browser performance tools on the target PC for rendering and end-to-end timings.

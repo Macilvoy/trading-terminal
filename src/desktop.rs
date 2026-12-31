@@ -5,11 +5,32 @@ use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
     platform::run_return::EventLoopExtRunReturn,
-    window::WindowBuilder,
+    window::{Icon, WindowBuilder},
 };
 use wry::{WebContext, WebViewBuilder};
 
 const HOME: &str = "http://127.0.0.1:8765/";
+
+// Use the same three slashes as the workspace mark for the window and taskbar.
+fn window_icon() -> Option<Icon> {
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let diagonal = x * 7 + y * 4;
+            let color: [u8; 4] = if (7..52).contains(&y) && (178..270).contains(&diagonal) {
+                [161, 149, 255, 255]
+            } else if (7..57).contains(&y) && (323..415).contains(&diagonal) {
+                [120, 101, 247, 255]
+            } else if y >= 36 && y < 57 && (470..550).contains(&diagonal) && x < 63 {
+                [67, 226, 189, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
+            rgba.extend_from_slice(&color);
+        }
+    }
+    Icon::from_rgba(rgba, 64, 64).ok()
+}
 
 pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut events = EventLoop::new();
@@ -17,6 +38,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .with_title("Trading Terminal  •  Paper trading")
         .with_inner_size(LogicalSize::new(1450.0, 925.0))
         .with_min_inner_size(LogicalSize::new(720.0, 540.0))
+        .with_window_icon(window_icon())
         .with_maximized(true)
         .build(&events)?;
     let mut context = WebContext::new(Some(dir.join("WebView2")));

@@ -150,3 +150,42 @@ test('screener does not inject cached public rows into demo mode',()=>{
  assert.doesNotMatch(e.watchlist.innerHTML,/95,000/);
  assert.equal(run("priceFmt('0.00000001')"),'0.00000001');
 });
+
+// Measures JS preparation only. The stub DOM does not measure layout, GPU or display time.
+if(process.env.TERMINAL_UI_BENCH==='1')test('mock market redraw benchmark',()=>{
+ const {run}=setup();
+ run(`state.market.candles=Array.from({length:1000},(_,i)=>({...state.market.candles[i%300],time:i*60000}));
+      for(const side of ['bids','asks'])state.market.book[side]=Array(20).fill(state.market.book[side][0]);`);
+ const samples=[];
+ for(let i=0;i<240;i++){
+   const t=performance.now();run('render()');
+   if(i>=40)samples.push(performance.now()-t);
+ }
+ samples.sort((a,b)=>a-b);
+ console.log('JS mock DOM 1000 candles, 40 levels, n=200, p50 / p95 (ms)',samples[99],samples[189]);
+});
+test('strategy errors survive a refresh and the stop control is usable from Markets',async()=>{
+ const {elements:e,run,queues,calls}=setup();
+ e.autoFast.value='10';e.autoSlow.value='30';e.lossLimit.value='100';
+ run("showPage('automation')");
+ queues.push({ok:false,body:{error:'Close existing position'}});
+ await e.autoForm.listeners.submit({preventDefault(){}});
+ run('render()');assert.equal(e.autoError.textContent,'Close existing position');
+ queues.push({body:{running:true,market:'BTCUSDT',message:'Waiting'}});
+ await e.autoForm.listeners.submit({preventDefault(){}});
+ assert.equal(e.autoError.textContent,'');
+ assert.equal(JSON.parse(calls.at(-1).options.body).loss_limit,'100');
+ run("showPage('market')");assert.equal(e.quickStop.disabled,false);
+ queues.push({body:{running:false,message:'Stopped'}});
+ await e.quickStop.listeners.click();assert.equal(calls.at(-1).url,'/api/automation/stop');
+ assert.equal(e.submitOrder.disabled,false);assert.equal(e.autoBanner.hidden,true);
+});
+test('optimizer uses the unseen part of the series for performance and export',async()=>{
+ const {elements:e,run,queues,calls}=setup();
+ const selected={fast:5,slow:20};
+ const holdout={bars:90,final_equity:9012.34,net_return_pct:-9.88,benchmark_pct:2,max_drawdown_pct:11,completed_trades:3,win_rate_pct:33,trades:6,fees:10,curve:[],fills:[]};
+ queues.push({body:{selected,holdout,train_bars:210,holdout_bars:90,trials:[{...selected,train_return_pct:88,train_drawdown_pct:3}]}});
+ await run('runResearch(true)');
+ assert.equal(calls.at(-1).url,'/api/optimize');assert.match(e.researchMetrics.innerHTML,/9,012.34 USDT/);
+ assert.match(e.optimizerResults.innerHTML,/88.00%/);assert.equal(e.exportResults.disabled,false);
+});
