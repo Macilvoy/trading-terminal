@@ -1,0 +1,127 @@
+"""Browser UI contract smoke test using a deliberately mocked local engine.
+
+Run with Python 3 + playwright installed and Chromium available.
+This validates UI behavior, not Rust or Binance connectivity.
+"""
+import json
+import math
+import os
+import threading
+import time
+from pathlib import Path
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from playwright.sync_api import sync_playwright
+
+WEB = Path(__file__).resolve().parents[1] / "web"
+selection = {"source": "demo", "symbol": "BTCUSDT", "interval": "5m"}
+generation = 1
+fills = []
+positions = {}
+cash = 10000
+fresh = True
+
+
+def snapshot():
+    px = {"BTCUSDT": 96500, "ETHUSDT": 3150, "SOLUSDT": 145, "BNBUSDT": 610, "XRPUSDT": 1.25}[selection["symbol"]]
+    now = int(time.time() * 1000)
+    candles = []
+    last = px * .97
+    for i in range(300):
+        close = px * (.97 + i * .00012 + .008 * math.sin(i / 12) + .003 * math.sin(i * 2.1))
+        candles.append(dict(time=now - (299-i)*300000,open=last,close=close,high=max(last,close)*1.001,low=min(last,close)*.999,volume=4+8*abs(math.sin(i)),closed=i<299))
+        last=close
+    px = candles[-1]["close"]
+    book = {k:[{"price":str(px*(1+s*.00008*i)), "quantity":str(i*0.05+0.2)} for i in range(1,21)] for k,s in [("bids",-1),("asks",1)]}
+    return {"market":{"selection":selection,"generation":generation,"candles":candles,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
+            "fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills},"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self,*a,**kw):super().__init__(*a,directory=str(WEB),**kw)
+    def log_message(self,*args):pass
+    def respond(self,obj,code=200):
+        encoded=json.dumps(obj).encode()
+        self.send_response(code);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(encoded)));self.end_headers();self.wfile.write(encoded)
+    def do_GET(self):
+        if self.path=="/api/state":return self.respond(snapshot())
+        return super().do_GET()
+    def do_POST(self):
+        global selection,generation,cash
+        assert self.headers["X-Terminal-Request"]=="1"
+        body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path=="/api/select":
+            selection=body;generation+=1
+            return self.respond({"generation":generation})
+        if self.path=="/api/paper/orders":
+            assert body["generation"]==generation
+            q=float(body["quantity"])
+            if q>1:return self.respond({"error":"Insufficient visible liquidity"},400)
+            p=float(snapshot()["market"]["book"]["asks"][0]["price"])
+            fill={"id":1,"time":int(time.time()*1000),"symbol":selection["symbol"],"side":body["side"],"quantity":str(q),"price":str(p),"notional":str(q*p),"fee":"0.1","realized":"0"}
+            fills.insert(0,fill);cash-=q*p
+            positions[selection["symbol"]]={"quantity":str(q),"cost":str(q*p),"mark":str(p),"mark_time":int(time.time()*1000)}
+            return self.respond(fill)
+        if self.path=="/api/backtest":
+            assert body["generation"]==generation
+            if body["fast"]>=body["slow"]:return self.respond({"error":"Invalid periods"},400)
+            return self.respond({"bars":100,"final_equity":10234,"net_return_pct":2.34,"benchmark_pct":1.1,"max_drawdown_pct":2,"fees":12,"trades":2,"completed_trades":1,"win_rate_pct":100,"curve":[{"time":1000*i,"equity":10000+2.34*i,"benchmark":10000+1.1*i} for i in range(100)]})
+        return self.respond({"error":"Unknown route"},404)
+
+
+def main():
+    global fresh
+    server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            executable=os.environ.get("CHROMIUM_PATH") or ("/usr/bin/chromium" if Path("/usr/bin/chromium").exists() else None)
+            browser=p.chromium.launch(executable_path=executable,args=["--no-sandbox"])
+            page=browser.new_page(viewport={"width":1440,"height":1000},device_scale_factor=1)
+            errors=[]
+            page.on("pageerror",lambda e:errors.append(str(e)))
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}")
+            page.wait_for_function("document.getElementById('status').textContent.includes('connected')")
+            assert page.locator("#submitOrder").is_enabled()
+            assert page.locator("#chart").evaluate("c=>c.width>300 && c.height>200")
+            if os.environ.get("TERMINAL_SCREENSHOT"):page.screenshot(path=os.environ["TERMINAL_SCREENSHOT"],full_page=True)
+            page.locator("#chartType").click()
+            assert page.locator("#chartType").inner_text()=="Line"
+            page.locator("#emaToggle").click()
+            assert page.locator("#emaToggle").get_attribute("aria-pressed")=="true"
+            page.locator("#chart").hover()
+            page.mouse.wheel(0,-300)
+            page.locator("#resetView").click()
+            page.locator('[data-symbol="ETHUSDT"]').click()
+            page.wait_for_function("document.getElementById('symbolTitle').textContent==='ETH' && !document.getElementById('submitOrder').disabled")
+            page.locator('[data-interval="15m"]').click()
+            page.wait_for_function("document.getElementById('chartLabel').textContent.includes('15m') && !document.getElementById('submitOrder').disabled")
+            page.locator("#quantity").fill("0.1")
+            page.locator("#submitOrder").click()
+            page.wait_for_function("document.getElementById('orderStatus').textContent.includes('Filled')")
+            page.locator('[data-tab="fills"]').click()
+            page.wait_for_function("document.getElementById('fills').textContent.includes('ETHUSDT')")
+            page.locator("#quantity").fill("2")
+            page.locator("#submitOrder").click()
+            page.wait_for_function("document.getElementById('orderStatus').textContent.includes('Insufficient')")
+            page.locator('[data-page="research"]').click()
+            page.locator("#runTest").click()
+            page.wait_for_function("document.getElementById('researchStatus').textContent.includes('Evaluated')")
+            assert "10,234.00" in page.locator("#researchMetrics").inner_text()
+            page.locator("#fast").fill("40")
+            page.locator("#runTest").click()
+            page.wait_for_function("document.getElementById('researchStatus').textContent.includes('Invalid')")
+            page.locator('[data-page="market"]').click()
+            fresh=False
+            page.wait_for_function("document.getElementById('submitOrder').disabled")
+            fresh=True
+            page.locator("#source").select_option("binance")
+            page.wait_for_function("document.getElementById('sourceDescription').textContent.includes('Binance') && !document.getElementById('submitOrder').disabled")
+            page.set_viewport_size({"width":390,"height":844})
+            page.wait_for_timeout(500)
+            assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth"),"mobile overflow"
+            assert not errors,errors
+            browser.close()
+    finally:server.shutdown()
+    print("UI contract: chart controls, market/timeframe/source switching, order success/error, fills, stale-feed guard, backtest success/error and mobile layout passed.")
+
+if __name__=="__main__":main()

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Trading Terminal · Market workspace</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>Trading Terminal</strong><small>LOCAL WORKSPACE</small></div></div>
+  <nav class="mainnav" aria-label="Workspace"><button class="nav active" data-page="market">Markets</button><button class="nav" data-page="research">Research</button></nav>
+  <div class="topright"><span class="pill paper"><span class="dot"></span> PAPER ONLY</span><label class="source-label"><span>Feed</span><select id="source"><option value="demo">Synthetic demo</option><option value="binance">Binance public</option></select></label></div>
+</header>
+<main>
+  <section class="market-header">
+    <div class="market-identity">
+      <div class="asset-icon" id="assetIcon">BTC</div>
+      <div><div class="symbol-line"><h1 id="symbolTitle">BTC</h1><span>/ USDT</span><span class="spot">SPOT</span></div><div class="caption" id="sourceDescription">Synthetic market · no exchange orders</div></div>
+    </div>
+    <div class="headline-price"><strong id="price">—</strong><span id="priceMove" class="caption">Awaiting data</span></div>
+    <div class="metric"><span>History high</span><strong id="rangeHigh">—</strong></div>
+    <div class="metric"><span>History low</span><strong id="rangeLow">—</strong></div>
+    <div class="metric"><span>Best spread</span><strong id="spread">—</strong></div>
+    <div class="feed-health"><span class="health-status" id="status"><span class="dot"></span> Connecting</span><small id="timing">Market update —</small></div>
+  </section>
+  <div class="notice" id="notice" role="status" hidden></div>
+  <section id="marketPage" class="working-grid">
+    <aside class="watch panel">
+      <div class="panel-title"><h2>Markets</h2><span class="tiny">USDT</span></div>
+      <div id="watchlist" class="watchlist" aria-label="Market selection"></div>
+      <div class="watch-info"><span class="section-label">CONNECTION</span><p id="connectionDetail">Starting local engine</p><div class="mini-metric"><span>Book age</span><b id="bookAge">—</b></div><div class="mini-metric"><span>Local frame</span><b id="frameTime">—</b></div><p class="muted">Local frame processing excludes network transit and exchange execution.</p></div>
+    </aside>
+    <section class="chart-panel panel">
+      <div class="chart-top"><div><h2>Price chart</h2><span class="caption" id="chartLabel">BTC / USDT · 5m</span></div><button id="resetView" class="tool" title="Reset zoom and pan">Reset view</button></div>
+      <div class="chart-tools">
+        <div id="intervals" class="segmented" aria-label="Chart interval"></div>
+        <div class="chart-controls"><button id="chartType" class="tool" title="Toggle candlestick or line chart">Candles</button><button id="smaToggle" class="tool active" aria-pressed="true">SMA 20</button><button id="emaToggle" class="tool" aria-pressed="false">EMA 50</button><button id="volumeToggle" class="tool active" aria-pressed="true">Volume</button></div>
+      </div>
+      <div class="chart-readout" id="chartReadout">Awaiting candle history</div>
+      <div class="chart-area" id="chartArea"><canvas id="chart" aria-label="Interactive price chart"></canvas><div class="chart-empty" id="chartEmpty">Waiting for candle history</div></div>
+      <div class="chart-footer"><span><i class="legend-dot blue"></i> SMA 20 <i class="legend-dot amber"></i> EMA 50</span><span>Scroll to zoom · drag to pan · UTC</span></div>
+    </section>
+    <aside class="book-panel panel">
+      <div class="panel-title"><h2>Order book</h2><span class="tiny" id="bookKind">8 OF 20</span></div>
+      <div class="column-head order-row"><span>Price (USDT)</span><span>Size</span></div>
+      <div id="asks" class="book-side"></div>
+      <div class="book-mid"><span id="midPrice">—</span><small id="bookSpread">Spread —</small></div>
+      <div id="bids" class="book-side"></div>
+      <div class="panel-title trade-title"><h2>Recent trades</h2><span class="tiny">LATEST</span></div>
+      <div class="column-head trade-row"><span>Price</span><span>Size</span><span>UTC</span></div>
+      <div id="marketTrades" class="recent-trades"></div>
+    </aside>
+    <section class="portfolio panel">
+      <div class="panel-title"><h2>Paper portfolio</h2><span id="accountMode" class="tiny">DEMO ACCOUNT</span></div>
+      <div class="portfolio-metrics">
+        <div><span>Estimated equity</span><strong id="equity">—</strong><small>USDT · last observed marks</small></div>
+        <div><span>Available cash</span><strong id="cash">—</strong></div>
+        <div><span>Realized P&L</span><strong id="realized">—</strong></div>
+        <div><span>Simulated fees</span><strong id="fees">—</strong></div>
+      </div>
+      <div class="portfolio-tabs"><button class="tab active" data-tab="positions">Positions <span id="positionCount">0</span></button><button class="tab" data-tab="fills">Fill history <span id="fillCount">0</span></button></div>
+      <div id="positions" class="table-wrap"></div><div id="fills" class="table-wrap" hidden></div>
+      <div class="portfolio-foot">In-memory paper account · separate balances for demo and Binance · no funds at risk</div>
+    </section>
+    <section class="order-panel panel">
+      <div class="panel-title"><h2>Paper order</h2><span class="tiny">MARKET</span></div>
+      <div class="side-selector"><button id="buySide" class="side-buy active" aria-pressed="true">Buy</button><button id="sellSide" class="side-sell" aria-pressed="false">Sell</button></div>
+      <form id="orderForm">
+        <label>Base asset quantity <span id="orderAsset">BTC</span><input id="quantity" type="number" inputmode="decimal" step="0.00000001" min="0.00000001" placeholder="0.00000000" required></label>
+        <div class="mini-metric"><span>Est. notional</span><b id="estimated">—</b></div>
+        <div class="mini-metric"><span>Assumed fee</span><b id="feeRate">0.10%</b></div>
+        <div class="mini-metric"><span>Max order notional</span><b id="orderLimit">2,500 USDT</b></div>
+        <button type="submit" id="submitOrder" class="primary buy" disabled>Simulate buy</button>
+        <div class="form-status" id="orderStatus" role="status">Awaiting fresh market data</div>
+      </form>
+    </section>
+  </section>
+  <section id="researchPage" class="research-grid" hidden>
+    <section class="panel configuration">
+      <div class="panel-title"><h2>Backtest configuration</h2><span class="tiny">SMA CROSSOVER</span></div>
+      <p class="caption">Evaluate a long-only moving-average strategy on the selected market's closed candles. Orders use the following candle's open.</p>
+      <form id="researchForm">
+        <label>Fast SMA period<input id="fast" type="number" min="2" max="199" value="10" required></label>
+        <label>Slow SMA period<input id="slow" type="number" min="3" max="200" value="30" required></label>
+        <label>Starting capital (USDT)<input id="capital" type="number" min="1" max="1000000" value="10000" required></label>
+        <label>Fee assumption (bps)<input id="feeBps" type="number" min="0" max="100" step="0.1" value="10" required></label>
+        <label>Slippage assumption (bps)<input id="slippageBps" type="number" min="0" max="100" step="0.1" value="5" required></label>
+        <button class="primary" type="submit" id="runTest" disabled>Run backtest</button>
+        <div id="researchStatus" class="form-status" role="status">Awaiting closed candles</div>
+      </form>
+    </section>
+    <section class="panel results">
+      <div class="panel-title"><h2>Performance</h2><span id="researchMarket" class="tiny">BTCUSDT · 5m</span></div>
+      <div class="research-metrics" id="researchMetrics"><div class="empty">Run a backtest to view results.</div></div>
+      <div class="equity-chart"><canvas id="equityChart" aria-label="Backtest equity and benchmark curves"></canvas></div>
+      <div class="chart-footer"><span><i class="legend-dot blue"></i> Strategy <i class="legend-dot amber"></i> Buy and hold</span><span>Mark-to-market equity · not liquidated at end</span></div>
+      <p class="research-note">Research only. Limited candle history; no queue, funding, exchange filters, order book replay, or out-of-sample validation in this milestone. Simulated performance does not predict live returns.</p>
+    </section>
+  </section>
+</main>
+<footer><span>Trading Terminal v0.1</span><span>Local Rust engine · unsigned public market data · simulated execution</span></footer>
+</body>
+</html>
