@@ -13,7 +13,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from playwright.sync_api import sync_playwright
 
 WEB = Path(__file__).resolve().parents[1] / "web"
-selection = {"source": "demo", "symbol": "BTCUSDT", "interval": "5m"}
+selection = {"source": "binance", "symbol": "BTCUSDT", "interval": "5m"}
 generation = 1
 fills = []
 positions = {}
@@ -81,6 +81,7 @@ def main():
             page.on("pageerror",lambda e:errors.append(str(e)))
             page.goto(f"http://127.0.0.1:{server.server_address[1]}")
             page.wait_for_function("document.getElementById('status').textContent.includes('connected')")
+            assert page.locator("#source").input_value()=="binance"
             assert page.locator("#submitOrder").is_enabled()
             assert page.locator("#chart").evaluate("c=>c.width>300 && c.height>200")
             if os.environ.get("TERMINAL_SCREENSHOT"):page.screenshot(path=os.environ["TERMINAL_SCREENSHOT"],full_page=True)
@@ -113,7 +114,10 @@ def main():
             page.locator('[data-page="market"]').click()
             fresh=False
             page.wait_for_function("document.getElementById('submitOrder').disabled")
+            assert page.locator("#source").input_value()=="binance"
             fresh=True
+            page.locator("#source").select_option("demo")
+            page.wait_for_function("document.getElementById('sourceDescription').textContent.includes('Synthetic') && !document.getElementById('submitOrder').disabled")
             page.locator("#source").select_option("binance")
             page.wait_for_function("document.getElementById('sourceDescription').textContent.includes('Binance') && !document.getElementById('submitOrder').disabled")
             page.set_viewport_size({"width":390,"height":844})

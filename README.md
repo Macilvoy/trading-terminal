@@ -2,7 +2,7 @@
 
 A local-first Rust cryptocurrency trading research terminal. It combines interactive technical-analysis charts, public Binance Spot market data, simulated execution, and strategy research in one original interface.
 
-**Milestone 0.1 — initial paper-trading and analytics foundation.** No real-money orders, account credentials, private endpoints, subscriptions, or hosted services. The Binance feed is optional; the default synthetic feed works offline after building. All data and simulated balances remain on the local machine.
+**Milestone 0.1 — initial paper-trading and analytics foundation.** No real-money orders, account credentials, private endpoints, subscriptions, or hosted services. Binance public market data is the default; synthetic demo mode is an explicit offline/development option. All data and simulated balances remain on the local machine.
 
 ## Start on Windows
 
@@ -20,9 +20,9 @@ Open **http://127.0.0.1:8765**. Press Ctrl+C in the terminal to stop. Alternativ
 
 ## How to use
 
-1. The app starts in **Synthetic demo** mode. Prices and candles are fictional.
+1. The app starts in **Binance public** mode with real public Spot market data and a virtual 10,000 USDT paper account.
 2. Pick BTC, ETH, SOL, BNB, or XRP against USDT, and select a timeframe. Zoom with the wheel; drag to pan. Enable SMA 20, EMA 50 and volume or switch to a line chart.
-3. To see real public data, select **Binance public**. The app requests historical candles and listens to public spot depth, trades and kline WebSocket streams. No keys or account connection are needed. If the feed cannot connect, paper orders remain disabled; the app does not silently switch to demo.
+3. The default feed requests historical candles and listens to public spot depth, trades and kline WebSocket streams. No keys or account connection are needed. If the feed cannot connect, it retries and paper orders remain disabled; it never silently switches to demo. Select **Synthetic demo (offline)** only when intentionally testing with fictional prices.
 4. Enter a base asset quantity and simulate a market buy or sell. The order uses the current opposite-side top-20 depth, sweeps levels, includes an assumed 10 bps fee, and rejects insufficient cash/assets, insufficient depth, stale quotes, or orders above 2,500 USDT. A snapshot may be consumed by at most one simulated order in each account. This is deliberately not an exchange matching engine.
 5. Review portfolio positions, fill history, cash, fees and realized P&L. Demo and Binance-data paper accounts start with separate 10,000 synthetic USDT balances. The balances, trades and selection are session-only and reset on restarts. Positions outside the current market are marked at their last observed value.
 6. Open **Research**, configure the SMA crossover periods, capital, fee and slippage, and run a backtest on the selected feed's loaded closed candles (up to 300). Signals use only the previous candle, fills use the next open, and remaining holdings are marked to market rather than forcibly sold. Results include net return, buy-and-hold comparison, drawdown, fees and trade counts.
@@ -57,7 +57,7 @@ python tests/ui_contract.py
 
 Set `CHROMIUM_PATH` to a compatible installed Chromium-based browser if preferred. The browser test uses a mocked API; it does not verify Rust or live Binance.
 
-**Initial implementation validation:** five dependency-free Node UI contract tests passed. Rust compiler/runtime and a full Chromium binary were not available in the authoring workspace, so Rust compilation, unit tests, end-to-end browser smoke and actual Binance connectivity remain unverified until run on a toolchain-equipped machine. Cargo.lock should be generated and committed from the first successful build. No automated GitHub Actions workflow or paid service is enabled.
+**Implementation validation:** eight dependency-free Node UI contract tests passed, including the default public feed, explicit demo switching, and disconnected-feed safety checks. Rust compiler/runtime and a full Chromium binary were not available in the authoring workspace, so Rust compilation, unit tests, end-to-end browser smoke and actual Binance connectivity remain unverified until run on a toolchain-equipped machine. Cargo.lock should be generated and committed from the first successful build. No automated GitHub Actions workflow or paid service is enabled.
 
 ## Limitations and safety
 

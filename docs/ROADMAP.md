@@ -5,7 +5,7 @@ Scope: a standalone, no-subscription local trading research application, not a v
 ## M0 — initial implementation (current)
 
 - [x] Rust/Axum skeleton and loopback server
-- [x] Synthetic market mode, public Binance Spot REST and WebSocket adapter
+- [x] Public Binance Spot REST and WebSocket adapter (default), explicit offline synthetic mode; no automatic fallback
 - [x] Candles/line chart, scrolling, panning, timeframes, price overlays, volume
 - [x] Partial depth and recent trade display
 - [x] Decimal paper ledger, market depth sweep, fee model, stale data and notional checks

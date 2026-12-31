@@ -12,13 +12,13 @@
 <header class="topbar">
   <div class="brand"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>Trading Terminal</strong><small>LOCAL WORKSPACE</small></div></div>
   <nav class="mainnav" aria-label="Workspace"><button class="nav active" data-page="market">Markets</button><button class="nav" data-page="research">Research</button></nav>
-  <div class="topright"><span class="pill paper"><span class="dot"></span> PAPER ONLY</span><label class="source-label"><span>Feed</span><select id="source"><option value="demo">Synthetic demo</option><option value="binance">Binance public</option></select></label></div>
+  <div class="topright"><span class="pill paper"><span class="dot"></span> PAPER ONLY</span><label class="source-label"><span>Feed</span><select id="source"><option value="binance" selected>Binance public</option><option value="demo">Synthetic demo (offline)</option></select></label></div>
 </header>
 <main>
   <section class="market-header">
     <div class="market-identity">
       <div class="asset-icon" id="assetIcon">BTC</div>
-      <div><div class="symbol-line"><h1 id="symbolTitle">BTC</h1><span>/ USDT</span><span class="spot">SPOT</span></div><div class="caption" id="sourceDescription">Synthetic market · no exchange orders</div></div>
+      <div><div class="symbol-line"><h1 id="symbolTitle">BTC</h1><span>/ USDT</span><span class="spot">SPOT</span></div><div class="caption" id="sourceDescription">Binance public spot · simulated orders only</div></div>
     </div>
     <div class="headline-price"><strong id="price">—</strong><span id="priceMove" class="caption">Awaiting data</span></div>
     <div class="metric"><span>History high</span><strong id="rangeHigh">—</strong></div>
@@ -54,7 +54,7 @@
       <div id="marketTrades" class="recent-trades"></div>
     </aside>
     <section class="portfolio panel">
-      <div class="panel-title"><h2>Paper portfolio</h2><span id="accountMode" class="tiny">DEMO ACCOUNT</span></div>
+      <div class="panel-title"><h2>Paper portfolio</h2><span id="accountMode" class="tiny">BINANCE PAPER</span></div>
       <div class="portfolio-metrics">
         <div><span>Estimated equity</span><strong id="equity">—</strong><small>USDT · last observed marks</small></div>
         <div><span>Available cash</span><strong id="cash">—</strong></div>

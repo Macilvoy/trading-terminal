@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const SYMBOLS = ['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT'];
 const INTERVALS = ['1m','5m','15m','1h','4h','1d'];
 const NAMES={BTC:'Bitcoin',ETH:'Ethereum',SOL:'Solana',BNB:'BNB',XRP:'XRP'};
-let state=null, selected={source:'demo',symbol:'BTCUSDT',interval:'5m'}, targetGeneration=0;
+let state=null, selected={source:'binance',symbol:'BTCUSDT',interval:'5m'}, targetGeneration=0;
 let busySelection=false, busyOrder=false, busyResearch=false, online=false, side='buy', page='market', report=null, lastGeneration=0, pollVersion=0;
 let chartMode='candles', showSma=true, showEma=false, showVolume=true, visibleCount=110, offset=0, pointer=null, drag=null;
 const fmt=(n,d=2)=>Number.isFinite(Number(n))?Number(n).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}):'—';
@@ -38,7 +38,7 @@ async function poll(){
       online=true;notice();state=data;selected=data.market.selection;
       if(lastGeneration!==data.market.generation){
         lastGeneration=data.market.generation;offset=0;pointer=null;report=null;drawResearch();
-        status('orderStatus','Paper orders use current visible depth.');status('researchStatus','Configure and run a research replay.');
+        status('orderStatus',data.fresh?'Paper orders use current visible depth.':'Awaiting fresh market data');status('researchStatus','Configure and run a research replay.');
       }
       render();
     }
@@ -105,10 +105,17 @@ function render(){
   const m=state.market;renderControls();
   const candles=m.candles, last=candles.at(-1);
   set('price',last?priceFmt(last.close):'—');
-  if(last){const change=(last.close-last.open)/last.open*100; signed('priceMove',change,'% · current candle');}else set('priceMove','Awaiting data');
+  if(last){const change=(last.close-last.open)/last.open*100; signed('priceMove',change,state.fresh&&online?'% · current candle':'% · last observed candle');}else set('priceMove','Awaiting data');
   const lo=candles.length?Math.min(...candles.map(c=>c.low)):NaN,hi=candles.length?Math.max(...candles.map(c=>c.high)):NaN;
   set('rangeHigh',priceFmt(hi));set('rangeLow',priceFmt(lo));
-  const ready=state.fresh&&online;$('status').className='health-status '+(ready?'ready':'offline');$('status').textContent=ready?'● '+(m.selection.source==='demo'?'Demo connected':'Binance connected'):(m.status==='ready'?'● Stale market data':'● '+m.status);
+  const ready=state.fresh&&online, feedName=m.selection.source==='demo'?'Demo':'Binance';
+  $('status').className='health-status '+(ready?'ready':'offline');
+  $('status').textContent=ready?'● '+feedName+' connected':(m.status==='ready'?'● Stale '+feedName+' data':'● '+feedName+' '+m.status);
+  if(!busyOrder){
+    const waiting='Awaiting fresh market data';
+    if(!ready)status('orderStatus',waiting);
+    else if($('orderStatus').textContent===waiting)status('orderStatus','Paper orders use current visible depth.');
+  }
   set('timing',m.last_update_ms?('Last frame '+time(m.last_update_ms)+' UTC'):'Market update —');
   set('connectionDetail',m.detail);set('bookAge',state.book_age_ms==null?'—':state.book_age_ms+' ms');
   set('frameTime',m.last_update_ms?m.local_us+' µs':'—');set('feeRate',fmt(state.fee_bps/100,2)+'%');set('orderLimit',fmt(state.max_order_notional,0)+' USDT');
@@ -116,7 +123,7 @@ function render(){
 }
 function estimate(){
   const q=Number($('quantity').value),levels=side==='buy'?state?.market.book.asks:state?.market.book.bids;
-  if(!levels||!q||q<=0){set('estimated','—');return;}
+  if(!online||!state?.fresh||!levels||!q||q<=0){set('estimated','—');return;}
   let remaining=q,total=0;
   for(const l of levels){const take=Math.min(remaining,Number(l.quantity));total+=take*Number(l.price);remaining-=take;if(remaining<=1e-10)break;}
   set('estimated',remaining>1e-10?'Insufficient depth':fmt(total)+' USDT');

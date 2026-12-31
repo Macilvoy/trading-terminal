@@ -24,7 +24,7 @@ pub struct Selection {
 }
 impl Default for Selection {
     fn default() -> Self {
-        Self { source: Source::Demo, symbol: "BTCUSDT".into(), interval: "5m".into() }
+        Self { source: Source::Binance, symbol: "BTCUSDT".into(), interval: "5m".into() }
     }
 }
 impl Selection {
@@ -324,6 +324,20 @@ pub async fn run(shared: Shared, mut config: tokio::sync::watch::Receiver<(Selec
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test] fn default_public_feed_waits_for_market_data_without_synthetic_fallback() {
+        let selection=Selection::default();
+        assert_eq!(selection.source,Source::Binance);
+        let mut m=Market::new(selection,1);
+        assert!(m.candles.is_empty());
+        assert!(m.trades.is_empty());
+        assert!(!m.fresh());
+        m.disconnect("offline".into());
+        assert_eq!(m.selection.source,Source::Binance);
+        assert_eq!(m.status,"reconnecting");
+        assert!(m.candles.is_empty());
+        assert!(m.book.bids.is_empty() && m.book.asks.is_empty());
+        assert!(!m.fresh());
+    }
     #[test] fn invalid_book_and_out_of_order_snapshot_are_ignored() {
         let mut m = Market::new(Selection::default(),1);
         m.replace_book(demo_book(100.0),5);
