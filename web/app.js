@@ -180,7 +180,7 @@ function render(){
   }
   set('timing',m.last_update_ms?('Last frame '+time(m.last_update_ms)+' UTC'):'Market update —');
   set('connectionDetail',m.detail);set('bookAge',state.book_age_ms==null?'—':state.book_age_ms+' ms');
-  set('frameTime',m.last_update_ms?m.local_us+' µs':'—');set('feeRate',fmt(state.fee_bps/100,2)+'%');set('orderLimit',fmt(state.max_order_notional,0)+' USDT');
+  set('frameTime',m.last_update_ms?m.local_us+' µs':'—');set('feeRate',fmt(state.fee_bps/100,2)+'%');
   if(page==='market'){
     if(!historical){renderBook(m);estimate();}else set('spread','—');
     renderPortfolio(state.account);draw();
@@ -190,7 +190,8 @@ function render(){
 function estimate(){
   const rules=state?.market.instrument;
   set('quantityStep',rules?String(rules.quantity_step):'—');
-  set('minimumOrder',rules?raw(rules.min_notional,8)+' USDT':'—');
+  const cap=Math.min(Number(state?.max_order_notional??2500),Number(rules?.max_notional??Infinity));
+  set('orderLimit',(rules?raw(rules.min_notional,8)+'–':'')+raw(cap,8)+' USDT');
   $('quantity').step=rules?String(rules.quantity_step):'any';
   $('quantity').min=rules?String(rules.quantity_step):'0.00000001';
   $('quantity').max=rules?String(rules.max_quantity):'1000000';

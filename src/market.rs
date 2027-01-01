@@ -613,6 +613,8 @@ mod feed_tests {
         let selection=Selection::default();
         let shared=Arc::new(Mutex::new(crate::Engine::new(selection.clone(),Default::default(),Default::default())));
         let generation=shared.lock().unwrap().market.generation;
+        let dir=std::env::temp_dir().join(format!("terminal-history-feed-{}-{}",std::process::id(),now_ms()));
+        let (cache,writer)=HistoryCache::start(&dir);
         let snapshot_requested=Arc::new(Notify::new());
         let release_snapshot=Arc::new(Notify::new());
         let rest_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -620,7 +622,7 @@ mod feed_tests {
         let rest_router=Router::new()
             .route("/api/v3/exchangeInfo",get(||async {Json(crate::instrument::fixture())}))
             .route("/api/v3/klines",get(||async {
-                Json(json!([[0,"100","101","99","100","5",60000]]))
+                Json(json!([[0,"100","101","99","100","5",299999],[300000,"100","102","99","101","5",599999],[600000,"101","103","100","102","5",899999]]))
             }))
             .route("/api/v3/depth",get({
                 let requested=snapshot_requested.clone();
@@ -639,13 +641,14 @@ mod feed_tests {
         let ws_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws_base=format!("ws://{}",ws_listener.local_addr().unwrap());
 
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let engine=shared.clone();
             let sel=selection.clone();
             let rest=rest.clone();
             let ws_base=ws_base.clone();
+            let session_cache=cache.clone();
             let task=tokio::spawn(async move {
-                binance_session(&engine,&sel,generation,&reqwest::Client::new(),&rest,&ws_base,None).await
+                binance_session(&engine,&sel,generation,&reqwest::Client::new(),&rest,&ws_base,Some(&session_cache)).await
             });
             let (stream,_)=timeout(Duration::from_secs(5),ws_listener.accept()).await.unwrap().unwrap();
             let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -661,8 +664,19 @@ mod feed_tests {
                 assert_eq!(engine.market.instrument.as_ref().unwrap().quantity_step,Decimal::new(1,5));
                 assert_eq!(engine.market.book.bids[0].quantity,Decimal::from(7));
             }
-            // The missing ID 103 must cause the feed to invalidate the book.
-            socket.send(packet(104,105,json!([["99","500"]]),json!([]))).await.unwrap();
+            if attempt==0 {
+                assert_eq!(shared.lock().unwrap().market.research_bars,2);
+                socket.send(Message::Text(json!({"stream":"btcusdt@kline_5m","data":{"k":{"t":600000,"o":"101","h":"104","l":"100","c":"103","v":"6","x":true}}}).to_string().into())).await.unwrap();
+                until(||shared.lock().unwrap().market.research_bars==3).await;
+                // The missing ID 103 must cause the feed to invalidate the book.
+                socket.send(packet(104,105,json!([["99","500"]]),json!([]))).await.unwrap();
+            } else {
+                // Prior confirmed history survives a reconnect and overlapping REST response.
+                assert_eq!(shared.lock().unwrap().market.research_bars,3);
+                assert_eq!(shared.lock().unwrap().market.archive.last().unwrap().close,103.);
+                // Missing expected candle at 900000 must invalidate the execution book.
+                socket.send(Message::Text(json!({"stream":"btcusdt@kline_5m","data":{"k":{"t":1200000,"o":"101","h":"104","l":"100","c":"103","v":"6","x":false}}}).to_string().into())).await.unwrap();
+            }
             let message=timeout(Duration::from_secs(5),task).await.unwrap().unwrap().unwrap_err();
             assert!(message.contains("gap"));
             let engine=shared.lock().unwrap();
@@ -672,5 +686,12 @@ mod feed_tests {
             assert_eq!(engine.market.selection.source,Source::Binance);
         }
         rest_task.abort();
+        drop(cache);
+        writer.await.unwrap();
+        let bytes=std::fs::read(dir.join("history-v1/BTCUSDT-5m.json")).unwrap();
+        let cached:Vec<Candle>=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cached.len(),3);
+        assert_eq!(cached.last().unwrap().close,103.);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

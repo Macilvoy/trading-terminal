@@ -111,7 +111,7 @@
       <div class="side-selector"><button id="buySide" class="side-buy active" aria-pressed="true">Buy</button><button id="sellSide" class="side-sell" aria-pressed="false">Sell</button></div>
       <form id="orderForm">
         <div class="mini-metric"><span id="availableLabel">Available USDT</span><b id="availableAmount">—</b></div>
-        <label for="quantity">Quantity</label>
+        <label for="quantity" class="quantity-label">Quantity <span>Step <b id="quantityStep">—</b></span></label>
         <div class="quantity-group"><input id="quantity" type="number" inputmode="decimal" step="0.00000001" min="0.00000001" max="1000000" placeholder="0.00" required><b id="orderAsset">BTC</b></div>
         <div class="sizing">
           <button class="tool" type="button" data-percent="25" disabled>25%</button>
@@ -119,11 +119,9 @@
           <button class="tool" type="button" data-percent="75" disabled>75%</button>
           <button id="maxQuantity" class="tool max-button" type="button" disabled>Max</button>
         </div>
-        <div class="mini-metric"><span>Quantity step</span><b id="quantityStep">—</b></div>
-        <div class="mini-metric"><span>Min. order value</span><b id="minimumOrder">—</b></div>
         <div class="mini-metric"><span>Order value</span><b id="estimated">—</b></div>
         <div class="mini-metric"><span>Fee · <span id="feeRate">0.10%</span></span><b id="estimatedFee">—</b></div>
-        <div class="mini-metric"><span>Order cap</span><b id="orderLimit">2,500 USDT</b></div>
+        <div class="mini-metric"><span>Order limits</span><b id="orderLimit">2,500 USDT</b></div>
         <div class="mini-metric total"><span id="totalLabel">Est. cost</span><b id="orderTotal">—</b></div>
         <button type="submit" id="submitOrder" class="primary buy" disabled>Simulate buy</button>
         <div class="form-status" id="orderStatus" role="status">Awaiting fresh market data</div>

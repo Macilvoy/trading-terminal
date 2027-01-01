@@ -34,7 +34,7 @@ def snapshot():
         last=close
     px = candles[-1]["close"]
     book = {k:[{"price":str(px*(1+s*.00008*i)), "quantity":str(i*0.05+0.2)} for i in range(1,21)] for k,s in [("bids",-1),("asks",1)]}
-    return {"market":{"selection":selection,"generation":generation,"candles":candles,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
+    return {"market":{"selection":selection,"generation":generation,"candles":candles,"instrument":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"10","max_notional":None},"research_bars":299,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
             "automation":automation,"fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills},"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
 
 
@@ -97,6 +97,8 @@ def main():
             page.wait_for_function("document.getElementById('status').textContent.includes('connected')")
             assert page.locator("#source").input_value()=="binance"
             assert page.locator("#submitOrder").is_enabled()
+            assert page.locator("#quantityStep").inner_text()=="0.00001"
+            assert "5–" in page.locator("#orderLimit").inner_text()
             assert page.locator("#chart").evaluate("c=>c.width>300 && c.height>200")
             if os.environ.get("TERMINAL_SCREENSHOT"):page.screenshot(path=os.environ["TERMINAL_SCREENSHOT"],full_page=True)
             for width,height in [(1920,1080),(1366,768),(1280,720),(1024,768),(810,900),(390,844)]:
