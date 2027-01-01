@@ -3,6 +3,8 @@
 #[cfg(all(windows, feature = "desktop"))]
 mod desktop;
 mod market;
+mod instrument;
+mod history;
 mod depth;
 mod paper;
 mod research;
@@ -70,6 +72,7 @@ async fn snapshot(State(app):State<App>, Query(cursor):Query<Cursor>)->Json<Valu
         let tail = same && cursor.revision == Some(e.market.history_revision) && !e.market.candles.is_empty();
         let same_fills = same && cursor.fill == Some(a.fill_id());
         let mut m = e.market.clone();
+        if m.selection.source==Source::Demo {m.research_bars=m.candles.iter().filter(|c|c.closed).count();}
         if tail { m.candles = vec![*m.candles.last().unwrap()]; }
         (m, a.snapshot(!same_fills), e.automation.clone(), tail, same_fills, a.fill_id())
     };
@@ -97,12 +100,18 @@ struct Order {
     use_max:bool,
 }
 #[derive(Deserialize)]
-struct MaxOrder { side:Side, generation:u64 }
+struct MaxOrder { side:Side, generation:u64, #[serde(default="full_percent")] percent:u32 }
+fn full_percent()->u32 {100}
 async fn max_order(State(app):State<App>,headers:HeaderMap,Json(req):Json<MaxOrder>)->Result<Json<Value>,ApiError>{
     guard(&headers)?;
     let e=app.engine.lock().expect("engine lock");
     if e.market.generation!=req.generation || !e.market.fresh(){return Err(err("Market selection changed or order book is stale"));}
-    let qty=e.account(e.market.selection.source).max_quantity(&e.market.selection.symbol,req.side,&e.market.book);
+    if !(1..=100).contains(&req.percent) {return Err(err("Percentage must be between 1 and 100"));}
+    let m=&e.market;
+    let rules=m.instrument.as_ref().ok_or_else(||err("Instrument metadata unavailable"))?;
+    let account=e.account(m.selection.source);
+    let maximum=account.max_quantity(&m.selection.symbol,req.side,&m.book,rules);
+    let qty=account.permitted_fraction(&m.selection.symbol,req.side,&m.book,rules,maximum,Decimal::new(req.percent as i64,2));
     Ok(Json(json!({"quantity":qty.to_string()})))
 }
 fn prepare_fill(e:&Engine,side:Side,qty:Decimal,generation:u64)->Result<(Source,Account,paper::Fill),String>{
@@ -111,7 +120,8 @@ fn prepare_fill(e:&Engine,side:Side,qty:Decimal,generation:u64)->Result<(Source,
     let source=e.market.selection.source;let symbol=&e.market.selection.symbol;
     let key=(e.market.generation,e.market.last_book_id.ok_or("No order book")?);
     let mut candidate=e.account(source).clone();
-    let fill=candidate.execute(symbol,side,qty,&e.market.book,key)?;
+    let rules=e.market.instrument.as_ref().ok_or("Instrument metadata unavailable")?;
+    let fill=candidate.execute(symbol,side,qty,&e.market.book,key,rules)?;
     Ok((source,candidate,fill))
 }
 // All order/control callers hold the execution gate. Persist outside the feed lock;
@@ -136,7 +146,10 @@ async fn paper_order(State(app):State<App>,headers:HeaderMap,Json(order):Json<Or
         if e.automation.running{return Err(err("Stop automation before placing a manual paper order"));}
         let size = if order.use_max {
             let m = &e.market;
-            let limit = e.account(m.selection.source).max_quantity(&m.selection.symbol, order.side, &m.book);
+            if m.generation!=order.generation || !m.fresh(){return Err(err("Market selection changed or order book is stale"));}
+            let rules=m.instrument.as_ref().ok_or_else(||err("Instrument metadata unavailable"))?;
+            rules.validate_quantity(qty).map_err(err)?;
+            let limit = e.account(m.selection.source).max_quantity(&m.selection.symbol, order.side, &m.book,rules);
             if limit.is_zero() { return Err(err("No available simulated quantity")); }
             qty.min(limit)
         } else { qty };
@@ -151,7 +164,7 @@ struct Backtest { generation:u64, #[serde(flatten)] rules:research::Rules, #[ser
 fn research_candles(app:&App,generation:u64)->Result<Vec<market::Candle>,ApiError>{
     let e=app.engine.lock().expect("engine lock");
     if e.market.generation!=generation{return Err(err("Selection changed; run again"));}
-    Ok(e.market.candles.clone())
+    Ok(e.market.research_history().to_vec())
 }
 async fn backtest(State(app):State<App>,headers:HeaderMap,Json(req):Json<Backtest>)->Result<Json<research::Report>,ApiError>{
     guard(&headers)?;
@@ -177,9 +190,9 @@ async fn start_automation(State(app):State<App>,headers:HeaderMap,Json(req):Json
     if e.automation.running{return Err(err("Automation already running"));}
     if !e.market.fresh()||e.market.generation!=req.generation{return Err(err("Choose a connected market"));}
     if e.account(e.market.selection.source).quantity(&e.market.selection.symbol)>Decimal::ZERO{return Err(err("Close the current market's manual paper position before starting automation"));}
-    let closed=e.market.candles.iter().filter(|c|c.closed).count();
+    let closed=e.market.research_history().iter().filter(|c|c.closed).count();
     if closed<req.rules.warmup(){return Err(err("Not enough closed candles"));}
-    let last=e.market.candles.iter().rev().find(|c|c.closed).map(|c|c.time);
+    let last=e.market.research_history().iter().rev().find(|c|c.closed).map(|c|c.time);
     let baseline = e.account(e.market.selection.source).session_value(&e.market.selection.symbol);
     e.automation=Automation{running:true,baseline,loss_limit:req.loss_limit,session_pnl:Decimal::ZERO,generation:req.generation,market:e.market.selection.symbol.clone(),rules:Some(req.rules),last_candle:last,executions:0,message:"Waiting for the next closed candle".into()};
     Ok(Json(e.automation.clone()))
@@ -203,14 +216,17 @@ async fn automation_loop(app:App){
             let value = e.account(e.market.selection.source).session_value(&e.market.selection.symbol);
             if e.automation.check_loss(value) {continue;}
             if e.automation.message.starts_with("Paused") { e.automation.message="Waiting for the next closed candle".into(); }
-            let Some(last)=e.market.candles.iter().rev().find(|c|c.closed).copied() else{continue};
+            let Some(last)=e.market.research_history().iter().rev().find(|c|c.closed).copied() else{continue};
+            if e.market.research_history().iter().filter(|c|c.closed).count()<e.automation.rules.as_ref().expect("running strategy").warmup() {
+                e.automation.message="Paused: waiting for continuous closed-candle history".into();continue;
+            }
             if e.automation.last_candle.is_some_and(|t|t>=last.time){continue;}
             e.automation.last_candle=Some(last.time);
             let rules=e.automation.rules.clone().expect("running strategy");
             let source=e.market.selection.source;let symbol=e.market.selection.symbol.clone();
             let acct=e.account(source);let position=acct.position(&symbol);
             let quantity=position.as_ref().map(|p|p.quantity).unwrap_or_default();
-            let signal=research::latest_signal(&e.market.candles,&rules);
+            let signal=research::latest_signal(e.market.research_history(),&rules);
             let pnl_pct=position.as_ref().and_then(|p|{
                 use rust_decimal::prelude::ToPrimitive;
                 let cost=p.cost.to_f64()?;let q=p.quantity.to_f64()?;
@@ -220,11 +236,10 @@ async fn automation_loop(app:App){
             let side=if quantity==Decimal::ZERO && signal==research::Signal::Enter {Side::Buy}
                 else if quantity>Decimal::ZERO && (signal==research::Signal::Exit||protective){Side::Sell}
                 else {e.automation.message="Evaluated closed candle; no order".into();continue;};
-            let mut qty=acct.max_quantity(&symbol,side,&e.market.book);
-            if side==Side::Buy {
-                let fraction=Decimal::from_str(&format!("{:.6}",rules.allocation_pct/100.0)).unwrap_or(Decimal::ZERO);
-                qty=(qty*fraction*Decimal::from(100_000_000_i64)).floor()/Decimal::from(100_000_000_i64);
-            }
+            let instrument=e.market.instrument.as_ref().expect("fresh market metadata");
+            let maximum=acct.max_quantity(&symbol,side,&e.market.book,instrument);
+            let fraction=if side==Side::Buy { Decimal::from_str(&format!("{:.6}",rules.allocation_pct/100.0)).unwrap_or(Decimal::ZERO) } else {Decimal::ONE};
+            let qty=acct.permitted_fraction(&symbol,side,&e.market.book,instrument,maximum,fraction);
             match prepare_fill(&e,side,qty.normalize(),e.market.generation){
                 Ok(candidate)=>candidate,
                 Err(message)=>{e.automation.message=format!("Paper order skipped: {message}");continue;}
@@ -264,7 +279,8 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     let generation = engine.lock().expect("engine lock").market.generation;
     let(config,rx)=watch::channel((selection,generation));
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8765").await?;
-    tokio::spawn(market::run(engine.clone(),rx));
+    let (cache,history_writer)=history::HistoryCache::start(store.directory());
+    let market_task=tokio::spawn(market::run(engine.clone(),rx,cache));
     let state=App{engine,config,store,execution:Arc::new(AsyncMutex::new(())),
         screener:Arc::new(AsyncMutex::new(screener::Cache::default())),client:reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build()?};
     #[cfg(all(windows, feature = "desktop"))]
@@ -288,6 +304,9 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     #[cfg(not(all(windows, feature = "desktop")))]
     tokio::signal::ctrl_c().await?;
     let _ = close.send(());
+    market_task.abort();
+    let _=market_task.await;
+    let _=history_writer.await;
     // Let a pending simulated fill finish its durable write before shutting down.
     {
         let _gate = shutdown_state.execution.lock().await;

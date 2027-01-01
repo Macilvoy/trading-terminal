@@ -119,6 +119,8 @@
           <button class="tool" type="button" data-percent="75" disabled>75%</button>
           <button id="maxQuantity" class="tool max-button" type="button" disabled>Max</button>
         </div>
+        <div class="mini-metric"><span>Quantity step</span><b id="quantityStep">—</b></div>
+        <div class="mini-metric"><span>Min. order value</span><b id="minimumOrder">—</b></div>
         <div class="mini-metric"><span>Order value</span><b id="estimated">—</b></div>
         <div class="mini-metric"><span>Fee · <span id="feeRate">0.10%</span></span><b id="estimatedFee">—</b></div>
         <div class="mini-metric"><span>Order cap</span><b id="orderLimit">2,500 USDT</b></div>
@@ -131,7 +133,7 @@
   <section id="researchPage" class="research-grid" hidden>
     <section class="panel configuration">
       <div class="panel-title"><h2>Backtest configuration</h2><span class="tiny">CANDLE REPLAY</span></div>
-      <p class="caption">Evaluate long-only strategies on the selected market’s closed candles. Orders use the following candle’s open.</p>
+      <p class="caption">Evaluate long-only strategies on the selected market’s closed candles. Orders use the following candle’s open. <strong id="researchBarCount">0</strong> continuous closed candles available.</p>
       <form id="researchForm">
         <label>Strategy<select id="strategy"><option value="sma">SMA crossover</option><option value="ema">EMA crossover</option><option value="rsi">RSI mean reversion</option><option value="breakout">Channel breakout</option></select></label>
         <label><span id="fastLabel">Fast period</span><input id="fast" type="number" min="2" max="199" value="10" required></label>

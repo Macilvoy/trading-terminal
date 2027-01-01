@@ -95,10 +95,8 @@ test('backtest configuration reaches endpoint and renders result',async()=>{
  assert.match(e.researchMetrics.innerHTML,/10,234.00 USDT/);assert.match(e.researchStatus.textContent,/100 closed bars/);
  assert.equal(JSON.parse(calls.at(-1).options.body).slippage_bps,5);
 });
-test('sizing rounds down to eight decimal places on both sides and opts in to the execution cap',async()=>{
+test('sizing uses the server-quantized size on both sides and opts in to the execution cap',async()=>{
  const {elements:e,run,calls,queues}=setup();
- assert.equal(run("fractionOfMax('0.00000003',50)"),'0.00000001');
- assert.equal(run("fractionOfMax('1000000',75)"),'750000');
  queues.push({body:{quantity:'0.34257123'}});
  await e.maxQuantity.listeners.click();
  assert.equal(e.quantity.value,'0.34257123');
@@ -107,9 +105,10 @@ test('sizing rounds down to eight decimal places on both sides and opts in to th
  await e.orderForm.listeners.submit({preventDefault(){}});
  assert.equal(JSON.parse(calls.at(-1).options.body).use_max,true);
  assert.match(e.orderStatus.textContent,/Filled 0.34 BTC/);
- e.sellSide.listeners.click();queues.push({body:{quantity:'0.34'}});
+ e.sellSide.listeners.click();queues.push({body:{quantity:'0.085'}});
  await run('sizeOrder(25)');
  assert.equal(e.quantity.value,'0.085');
+ assert.equal(JSON.parse(calls.at(-1).options.body).percent,25);
  assert.equal(JSON.parse(calls.at(-1).options.body).side,'sell');
  e.quantity.value='0.01';e.quantity.listeners.input();
  assert.equal(run('maxInput'),null);

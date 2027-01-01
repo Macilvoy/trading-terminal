@@ -53,14 +53,14 @@ mod tests {
         let store=Store{dir:dir.clone()};
         let mut a=store.load(Source::Binance).unwrap();
         let b=Book{bids:vec![Level{price:Decimal::from(99),quantity:Decimal::from(10)}],asks:vec![Level{price:Decimal::from(101),quantity:Decimal::from(10)}]};
-        a.execute("BTCUSDT",Side::Buy,Decimal::ONE,&b,(1,1)).unwrap();
+        a.execute("BTCUSDT",Side::Buy,Decimal::ONE,&b,(1,1),&crate::instrument::InstrumentRules::demo()).unwrap();
         store.save(Source::Binance,&a).unwrap();
         let mut restored=store.load(Source::Binance).unwrap();
         assert_eq!(restored.quantity("BTCUSDT"),Decimal::ONE);
         assert_eq!(restored.view().cash,a.view().cash);
         assert_eq!(store.load(Source::Demo).unwrap().quantity("BTCUSDT"),Decimal::ZERO);
         // Snapshot IDs are session-local and intentionally not persisted.
-        restored.execute("BTCUSDT",Side::Sell,Decimal::ONE,&b,(1,1)).unwrap();
+        restored.execute("BTCUSDT",Side::Sell,Decimal::ONE,&b,(1,1),&crate::instrument::InstrumentRules::demo()).unwrap();
         store.save(Source::Binance,&restored).unwrap();
         assert_eq!(store.load(Source::Binance).unwrap().quantity("BTCUSDT"),Decimal::ZERO);
         fs::remove_dir_all(dir).unwrap();

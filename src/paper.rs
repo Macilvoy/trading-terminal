@@ -1,5 +1,6 @@
 //! A local spot simulator; no exchange credentials or order endpoints.
 use crate::market::{Book, Level, now_ms};
+use crate::instrument::InstrumentRules;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -70,34 +71,44 @@ impl Account {
     pub fn quantity(&self,symbol:&str)->Decimal {
         self.positions.get(symbol).map(|p|p.quantity).unwrap_or_default()
     }
-    pub fn max_quantity(&self,symbol:&str,side:Side,book:&Book)->Decimal {
+    pub fn max_quantity(&self,symbol:&str,side:Side,book:&Book,rules:&InstrumentRules)->Decimal {
         if !book.valid() { return Decimal::ZERO; }
         let levels=match side { Side::Buy=>&book.asks, Side::Sell=>&book.bids };
         let visible=levels.iter().map(|l|l.quantity).sum::<Decimal>();
-        let mut upper=visible.min(Decimal::from(MAX_QUANTITY));
+        let mut upper=visible.min(rules.max_quantity).min(Decimal::from(MAX_QUANTITY));
         if side==Side::Sell { upper=upper.min(self.quantity(symbol)); }
         let mut lo=0_i64;
-        let mut hi=(upper*Decimal::from(100_000_000_i64)).floor().to_i64().unwrap_or(0);
+        let mut hi=(rules.floor_quantity(upper)/rules.quantity_step).to_i64().unwrap_or(0);
         while lo<hi {
             let mid=lo+(hi-lo+1)/2;
-            let q=Decimal::new(mid,8);
+            let q=Decimal::from(mid)*rules.quantity_step;
             let allowed=walk_book(q,levels).is_ok_and(|cost| {
                 cost<=Decimal::from(MAX_ORDER_NOTIONAL)
+                    && rules.max_notional.map_or(true, |max|cost<=max)
                     && (side==Side::Sell || cost+(cost*Decimal::new(FEE_BPS,4)).round_dp(8)<=self.cash)
             });
             if allowed { lo=mid; } else { hi=mid-1; }
         }
-        let q=Decimal::new(lo,8);
-        if q>Decimal::ZERO && walk_book(q,levels).is_ok_and(|cost|cost>Decimal::ZERO) { q.normalize() } else { Decimal::ZERO }
+        let q=(Decimal::from(lo)*rules.quantity_step).normalize();
+        self.permitted_fraction(symbol,side,book,rules,q,Decimal::ONE)
     }
-    pub fn execute(&mut self, symbol:&str, side:Side, quantity:Decimal, book:&Book, book_key:(u64,u64)) -> Result<Fill,String> {
-        if quantity <= Decimal::ZERO || quantity > Decimal::from(MAX_QUANTITY) || quantity.scale() > 8 {
+    // Percentage sizing rounds down to the exchange grid. Below-minimum sizes return zero.
+    pub fn permitted_fraction(&self, symbol:&str, side:Side, book:&Book, rules:&InstrumentRules, maximum:Decimal, fraction:Decimal)->Decimal {
+        let q=rules.floor_quantity(maximum*fraction);
+        let levels=match side {Side::Buy=>&book.asks,Side::Sell=>&book.bids};
+        if rules.validate_quantity(q).is_err() || (side==Side::Sell && q>self.quantity(symbol)) {return Decimal::ZERO;}
+        if walk_book(q,levels).is_ok_and(|cost| cost>Decimal::ZERO && rules.validate_notional(cost).is_ok()) {q} else {Decimal::ZERO}
+    }
+    pub fn execute(&mut self, symbol:&str, side:Side, quantity:Decimal, book:&Book, book_key:(u64,u64), rules:&InstrumentRules) -> Result<Fill,String> {
+        if quantity <= Decimal::ZERO || quantity > Decimal::from(MAX_QUANTITY) || quantity.normalize().scale() > 8 {
             return Err("Quantity must be positive, at most 1,000,000, with up to eight decimals".into());
         }
+        rules.validate_quantity(quantity)?;
         if !book.valid() { return Err("Order book is unavailable".into()); }
         if self.last_book == Some(book_key) { return Err("Wait for the next order book snapshot".into()); }
         let levels=match side { Side::Buy=>&book.asks, Side::Sell=>&book.bids };
         let notional=walk_book(quantity,levels)?;
+        rules.validate_notional(notional)?;
         if notional <= Decimal::ZERO || notional > Decimal::from(MAX_ORDER_NOTIONAL) {
             return Err(format!("Simulated maximum order notional is {MAX_ORDER_NOTIONAL} USDT"));
         }
@@ -155,37 +166,58 @@ mod tests {
     #[test] fn sweep_multiple_levels_and_fees() {
         let mut a=Account::default();
         let b=book();
-        let f=a.execute("BTCUSDT",Side::Buy,d(3),&b,(1,1)).unwrap();
+        let f=a.execute("BTCUSDT",Side::Buy,d(3),&b,(1,1),&InstrumentRules::demo()).unwrap();
         assert_eq!(f.notional,d(304));
         assert_eq!(f.fee,Decimal::new(304,3));
         assert_eq!(a.view().cash,Decimal::new(9695696,3));
-        let s=a.execute("BTCUSDT",Side::Sell,d(3),&b,(1,2)).unwrap();
+        let s=a.execute("BTCUSDT",Side::Sell,d(3),&b,(1,2),&InstrumentRules::demo()).unwrap();
         assert_eq!(s.realized,Decimal::new(-7601,3));
         assert!(a.view().positions.is_empty());
     }
     #[test] fn max_quantity_respects_balance_depth_fee_cap_and_holdings() {
         let mut a=Account::default(); let b=book();
-        assert_eq!(a.max_quantity("BTCUSDT",Side::Sell,&b),Decimal::ZERO);
-        let max=a.max_quantity("BTCUSDT",Side::Buy,&b);
+        assert_eq!(a.max_quantity("BTCUSDT",Side::Sell,&b,&InstrumentRules::demo()),Decimal::ZERO);
+        let max=a.max_quantity("BTCUSDT",Side::Buy,&b,&InstrumentRules::demo());
         assert_eq!(max,d(22)); // total visible depth is below the notional limit
-        a.execute("BTCUSDT",Side::Buy,max,&b,(1,1)).unwrap();
-        assert_eq!(a.max_quantity("BTCUSDT",Side::Sell,&b),d(20)); // visible bids cap the sale
+        a.execute("BTCUSDT",Side::Buy,max,&b,(1,1),&InstrumentRules::demo()).unwrap();
+        assert_eq!(a.max_quantity("BTCUSDT",Side::Sell,&b,&InstrumentRules::demo()),d(20)); // visible bids cap the sale
         let mut low=Account::default(); low.cash=d(101);
-        let q=low.max_quantity("BTCUSDT",Side::Buy,&b);
+        let q=low.max_quantity("BTCUSDT",Side::Buy,&b,&InstrumentRules::demo());
         assert!(q<d(1) && q>Decimal::ZERO);
-        low.execute("BTCUSDT",Side::Buy,q,&b,(1,1)).unwrap();
+        low.execute("BTCUSDT",Side::Buy,q,&b,(1,1),&InstrumentRules::demo()).unwrap();
         assert!(low.cash>=Decimal::ZERO);
         let rich=Book{asks:vec![Level{price:d(100),quantity:d(100)}],bids:vec![Level{price:d(99),quantity:d(100)}]};
-        assert_eq!(Account::default().max_quantity("BTCUSDT",Side::Buy,&rich),d(25));
+        assert_eq!(Account::default().max_quantity("BTCUSDT",Side::Buy,&rich,&InstrumentRules::demo()),d(25));
+    }
+    #[test] fn exchange_grid_notional_and_dust() {
+        let mut a=Account::default();
+        let b=book();
+        let mut rules=InstrumentRules::from_exchange_info(&crate::instrument::fixture(),"BTCUSDT").unwrap();
+        rules.quantity_step=Decimal::new(3,2);
+        rules.min_quantity=rules.quantity_step;
+        rules.max_quantity=Decimal::new(104,2);
+        rules.min_notional=Decimal::from(10);
+        assert_eq!(a.max_quantity("BTCUSDT",Side::Buy,&b,&rules),Decimal::new(102,2));
+        let small=a.permitted_fraction("BTCUSDT",Side::Buy,&b,&rules,Decimal::new(102,2),Decimal::new(5,2));
+        assert_eq!(small,Decimal::ZERO);
+        assert!(a.execute("BTCUSDT",Side::Buy,Decimal::new(1,1),&b,(1,1),&rules).is_err());
+        assert!(a.execute("BTCUSDT",Side::Buy,Decimal::new(3,2),&b,(1,1),&rules).is_err());
+        assert_eq!(a.view().cash,d(INITIAL_CASH));
+        a.execute("BTCUSDT",Side::Buy,Decimal::new(12,2),&b,(1,1),&rules).unwrap();
+        rules.quantity_step=Decimal::new(5,2);
+        rules.min_quantity=rules.quantity_step;
+        // A ten-unit sale at 99 USDT is worth only 9.90 USDT.
+        assert_eq!(a.max_quantity("BTCUSDT",Side::Sell,&b,&rules),Decimal::ZERO);
+        assert_eq!(a.quantity("BTCUSDT"),Decimal::new(12,2));
     }
     #[test] fn bad_orders_are_atomic() {
         let mut a=Account::default();
         let b=book();
-        assert!(a.execute("BTCUSDT",Side::Sell,d(1),&b,(1,1)).is_err());
-        assert!(a.execute("BTCUSDT",Side::Buy,d(50),&b,(1,1)).is_err());
-        assert!(a.execute("BTCUSDT",Side::Buy,d(-1),&b,(1,1)).is_err());
+        assert!(a.execute("BTCUSDT",Side::Sell,d(1),&b,(1,1),&InstrumentRules::demo()).is_err());
+        assert!(a.execute("BTCUSDT",Side::Buy,d(50),&b,(1,1),&InstrumentRules::demo()).is_err());
+        assert!(a.execute("BTCUSDT",Side::Buy,d(-1),&b,(1,1),&InstrumentRules::demo()).is_err());
         assert_eq!(a.view().cash,d(INITIAL_CASH));
-        a.execute("BTCUSDT",Side::Buy,d(1),&b,(1,1)).unwrap();
-        assert!(a.execute("BTCUSDT",Side::Buy,d(1),&b,(1,1)).is_err());
+        a.execute("BTCUSDT",Side::Buy,d(1),&b,(1,1),&InstrumentRules::demo()).unwrap();
+        assert!(a.execute("BTCUSDT",Side::Buy,d(1),&b,(1,1),&InstrumentRules::demo()).is_err());
     }
 }

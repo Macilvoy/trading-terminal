@@ -53,7 +53,11 @@ def check(proc):
     assert len(update["market"]["candles"]) == (1 if update["tail"] else 1000)
     assert not api(f"state?generation={gen-1}&revision=0&fill=0")["tail"]
     order = {"generation": gen, "side": "buy"}
+    assert market["instrument"]["quantity_step"] == "0.00000001"
     size = api("paper/max", order)["quantity"]
+    quarter = api("paper/max", dict(order, percent=25))["quantity"]
+    assert Decimal(0) < Decimal(quarter) <= Decimal(size) / 4 + Decimal("0.0001")
+    api("paper/max", dict(order, percent=101), 400)
     assert Decimal(size) > 0
     fill = api("paper/orders", dict(order, quantity=size, use_max=True))
     assert Decimal(fill["quantity"]) <= Decimal(size)

@@ -16,10 +16,15 @@
 - Verify reconciliation and reconnection using a deterministic local exchange fixture.
 - Benchmark differential depth processing separately from network transit and rendering.
 
+## Data fidelity — instrument rules and closed history
+
+- Public spot exchangeInfo status, quantity increments and bounds, applicable notional filters, shared manual/automation validation and server-side percentage sizing.
+- Local cache of up to 10,000 contiguous closed public candles per market/interval, 32 recently written keys, and merge of the latest 1,000 REST candles on reconnect.
+- Reject missing/invalid instrument metadata and resynchronize on candle gaps; research never bridges missing candles. Longer historical backfill remains pending.
+
 ## Next — data fidelity and reliability
 
-- Add exchange instrument metadata, precision and quantity filters, then test against saved public fixtures.
-- Detect missing candles and repair history after reconnects. Validate sustained feed load.
+- Validate sustained feed load and repair gaps beyond the recent REST window.
 - Keep independent position marks for inactive instruments. Add a configurable watchlist, paper balance settings and ledger backup/recovery.
 - Measure release builds with realistic traffic. Separate feed parse, lock wait, strategy processing, persistence and screen-update timing.
 

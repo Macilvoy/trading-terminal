@@ -3,6 +3,7 @@
 Run with Python 3 + playwright installed and Chromium available.
 This validates UI behavior, not Rust or Binance connectivity.
 """
+from decimal import Decimal
 import json
 import math
 import os
@@ -58,7 +59,7 @@ class Handler(SimpleHTTPRequestHandler):
             selection=body;generation+=1
             return self.respond({"generation":generation})
         if self.path=="/api/paper/max":
-            return self.respond({"quantity":"0.04" if body["side"]=="buy" else "0.01"})
+            return self.respond({"quantity":str((Decimal("0.04" if body["side"]=="buy" else "0.01") * Decimal(body.get("percent", 100))/100).normalize())})
         if self.path=="/api/automation/start":
             automation.update(running=True,market=selection["symbol"],rules=body,message="Waiting",loss_limit=body["loss_limit"])
             return self.respond(automation)

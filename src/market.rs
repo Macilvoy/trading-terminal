@@ -1,6 +1,8 @@
 //! Source adapters and bounded public-market state. No private exchange API.
 use futures_util::{SinkExt, StreamExt};
 use crate::depth::{DepthBook, DepthUpdate, SNAPSHOT_LIMIT};
+use crate::instrument::InstrumentRules;
+use crate::history::{self,HistoryCache};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +39,7 @@ impl Selection {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Candle {
     pub time: u64, // open time in UTC milliseconds
     pub open: f64,
@@ -48,7 +50,7 @@ pub struct Candle {
     pub closed: bool,
 }
 impl Candle {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         [self.open, self.high, self.low, self.close].iter().all(|x| x.is_finite() && *x > 0.0)
             && self.volume.is_finite() && self.volume >= 0.0
             && self.high >= self.open.max(self.close) && self.low <= self.open.min(self.close)
@@ -79,6 +81,10 @@ pub struct Market {
     pub selection: Selection,
     pub generation: u64,
     pub candles: Vec<Candle>,
+    pub instrument: Option<InstrumentRules>,
+    #[serde(skip)]
+    pub archive: Arc<Vec<Candle>>,
+    pub research_bars: usize,
     pub history_revision: u64,
     pub book: Book,
     pub trades: Vec<Trade>,
@@ -93,15 +99,44 @@ pub struct Market {
 }
 impl Market {
     pub fn new(selection: Selection, generation: u64) -> Self {
-        Self { selection, generation, history_revision: 0, candles: vec![], book: Book::default(), trades: vec![],
+        let instrument=(selection.source==Source::Demo).then(InstrumentRules::demo);
+        Self { selection, generation, instrument, archive:Arc::new(vec![]), research_bars:0, history_revision: 0, candles: vec![], book: Book::default(), trades: vec![],
             status: "connecting", detail: "Starting market feed".into(), local_us: 0,
             last_update_ms: None, last_book: None, last_book_id: None }
     }
+    pub fn research_history(&self)->&[Candle] {
+        match self.selection.source {Source::Demo=>&self.candles,Source::Binance=>&self.archive}
+    }
+    fn seed_archive(&mut self,cached:&[Candle],candles:&[Candle]){
+        self.archive=Arc::new(history::merge_recent(cached,candles,interval_ms(&self.selection.interval),now_ms()));
+        self.research_bars=self.archive.len();
+    }
+    fn archive_candle(&mut self,c:Candle)->bool{
+        if !c.closed || !c.valid() || self.archive.last()==Some(&c){return false;}
+        let dt=interval_ms(&self.selection.interval);
+        if c.time%dt!=0 {return false;}
+        match self.archive.binary_search_by_key(&c.time,|bar|bar.time) {
+            Ok(i) => {
+                if self.archive[i]==c {return false;}
+                Arc::make_mut(&mut self.archive)[i]=c;
+            }
+            Err(i) if i==self.archive.len() => {
+                if self.archive.last().is_some_and(|last|last.time.checked_add(dt)!=Some(c.time)){return false;}
+                let bars=Arc::make_mut(&mut self.archive);
+                bars.push(c);
+                if bars.len()>history::MAX_HISTORY {bars.remove(0);}
+            }
+            Err(_) => return false, // A late candle outside the current contiguous run.
+        }
+        self.research_bars=self.archive.len();
+        true
+    }
     pub fn fresh(&self) -> bool {
-        self.status == "ready" && self.last_book.is_some_and(|t| t.elapsed() <= FRESHNESS) && self.book.valid()
+        self.status == "ready" && self.instrument.is_some() && self.last_book.is_some_and(|t| t.elapsed() <= FRESHNESS) && self.book.valid()
     }
     fn disconnect(&mut self, detail: String) {
         self.status = "reconnecting";
+        if self.selection.source==Source::Binance {self.instrument=None;}
         self.detail = detail;
         self.book = Book::default();
         self.last_book = None;
@@ -289,15 +324,29 @@ async fn depth_snapshot(client: &reqwest::Client, rest: &str, symbol: &str) -> R
     DepthBook::from_snapshot(&value).map_err(|e| (e,None))
 }
 
-async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str) -> Result<(), String> {
-    let result = binance_session_inner(shared,sel,generation,client,rest,websocket).await;
+async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str, cache:Option<&HistoryCache>) -> Result<(), String> {
+    let result = binance_session_inner(shared,sel,generation,client,rest,websocket,cache).await;
     if let Err(ref error) = result {
         update(shared,generation,|m|m.disconnect(error.clone()));
     }
     result
 }
 
-async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str) -> Result<(), String> {
+async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str, cache:Option<&HistoryCache>) -> Result<(), String> {
+    let response = client.get(format!("{rest}/api/v3/exchangeInfo"))
+        .query(&[("symbol",sel.symbol.as_str())])
+        .send().await.map_err(|e|format!("Instrument metadata: {e}"))?;
+    if matches!(response.status().as_u16(),418|429) {
+        let seconds=response.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(120).max(60);
+        update(shared,generation,|m|m.disconnect(format!("Instrument metadata rate limited; retrying after {seconds}s")));
+        sleep(Duration::from_secs(seconds)).await;
+        return Err("Exchange rate limit cooldown completed".into());
+    }
+    let value=response.error_for_status().map_err(|e|format!("Instrument metadata: {e}"))?
+        .json::<Value>().await.map_err(|e|format!("Instrument metadata response: {e}"))?;
+    let instrument=InstrumentRules::from_exchange_info(&value,&sel.symbol)?;
+    update(shared,generation,|m|m.instrument=Some(instrument));
     let response = client.get(format!("{rest}/api/v3/klines"))
         .query(&[("symbol", sel.symbol.as_str()), ("interval",sel.interval.as_str()), ("limit","1000")])
         .send().await.map_err(|e| format!("History: {e}"))?;
@@ -315,7 +364,15 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
     if candles.is_empty() { return Err("No valid historical candles".into()); }
     // Conservatively exclude the most recent REST bar from research until WS confirms closure.
     if let Some(last) = candles.last_mut() { last.closed = false; }
-    update(shared, generation, |m| { m.load_history(candles); m.trades.clear(); });
+    let cached=match cache {Some(cache)=>cache.load(sel).await,None=>vec![]};
+    update(shared, generation, |m| {
+        // Include the previous in-memory segment even if its checkpoint has not finished.
+        let prior=history::merge_recent(&cached,&m.archive,interval_ms(&sel.interval),now);
+        m.seed_archive(&prior,&candles);
+        m.load_history(candles);
+        m.trades.clear();
+        if let Some(cache)=cache {cache.enqueue(sel,m.archive.clone());}
+    });
     let symbol = sel.symbol.to_ascii_lowercase();
     let url = format!("{websocket}/stream?streams={symbol}@depth@100ms/{symbol}@trade/{symbol}@kline_{}",sel.interval);
     let (mut socket, _) = timeout(Duration::from_secs(15),connect_async(url))
@@ -392,11 +449,26 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
                                 pending.push((event,start));
                             }
                         } else {
+                            let mut history_gap=false;
                             update(shared, generation, |m| {
+                                if channel.strip_prefix("kline_")==Some(sel.interval.as_str()) {
+                                    if let Some(c)=stream_candle(&v["data"]["k"]) {
+                                        let dt=interval_ms(&sel.interval);
+                                        if c.time%dt!=0 || m.archive.last().is_some_and(|last|c.time>last.time.saturating_add(dt)) {
+                                            history_gap=true;
+                                            m.disconnect("Candle gap detected; reloading public history".into());
+                                            return;
+                                        }
+                                        if m.archive_candle(c) {
+                                            if let Some(cache)=cache {cache.enqueue(sel,m.archive.clone());}
+                                        }
+                                    }
+                                }
                                 apply_message(m, stream, &v["data"]);
                                 m.last_update_ms = Some(now_ms());
                                 m.local_us = start.elapsed().as_micros() as u64;
                             });
+                            if history_gap {return Err("Candle gap detected; reloading public history".into());}
                         }
                     }
                     _ => {}
@@ -406,25 +478,25 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
     }
 }
 
-async fn binance(shared: Shared, sel: Selection, generation: u64) {
+async fn binance(shared: Shared, sel: Selection, generation: u64, cache:&HistoryCache) {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(12)).build().expect("HTTP client");
     let mut delay = 2;
     loop {
         let began = Instant::now();
         let _ = binance_session(&shared, &sel, generation, &client,
-            "https://data-api.binance.vision", "wss://data-stream.binance.vision").await;
+            "https://data-api.binance.vision", "wss://data-stream.binance.vision",Some(cache)).await;
         if began.elapsed() > Duration::from_secs(60) { delay = 2; }
         sleep(Duration::from_secs(delay)).await;
         delay = (delay*2).min(60);
     }
 }
-pub async fn run(shared: Shared, mut config: tokio::sync::watch::Receiver<(Selection,u64)>) {
+pub async fn run(shared: Shared, mut config: tokio::sync::watch::Receiver<(Selection,u64)>, cache:HistoryCache) {
     loop {
         let (selection,generation) = config.borrow_and_update().clone();
         let worker = async {
             match selection.source {
                 Source::Demo => demo(shared.clone(),selection,generation).await,
-                Source::Binance => binance(shared.clone(),selection,generation).await,
+                Source::Binance => binance(shared.clone(),selection,generation,&cache).await,
             }
         };
         tokio::select! { _ = worker => {}, changed = config.changed() => { if changed.is_err() { break; } } }
@@ -451,6 +523,7 @@ mod tests {
     }
     #[test] fn invalid_book_and_out_of_order_snapshot_are_ignored() {
         let mut m = Market::new(Selection::default(),1);
+        m.instrument=Some(InstrumentRules::demo());
         m.replace_book(demo_book(100.0),5);
         let before=m.book.bids[0].price;
         m.replace_book(demo_book(200.0),4);
@@ -465,6 +538,7 @@ mod tests {
     }
     #[test] fn stale_book_blocks_execution() {
         let mut m=Market::new(Selection::default(),1);
+        m.instrument=Some(InstrumentRules::demo());
         m.replace_book(demo_book(100.0),1);
         m.last_book=Some(Instant::now()-Duration::from_secs(4));
         assert!(!m.fresh());
@@ -473,6 +547,7 @@ mod tests {
     #[ignore = "opt-in local latency benchmark; run in release mode"]
     fn benchmark_partial_depth() {
         let mut m=Market::new(Selection::default(),1);
+        m.instrument=Some(InstrumentRules::demo());
         let mut timings=Vec::with_capacity(100_000);
         for id in 1..=100_000 {
             let packet=format!(r#"{{"lastUpdateId":{id},"bids":[["99","2"]],"asks":[["101","3"]]}}"#);
@@ -487,6 +562,7 @@ mod tests {
     }
     #[test] fn valid_partial_depth_and_kline() {
         let mut m=Market::new(Selection::default(),1);
+        m.instrument=Some(InstrumentRules::demo());
         apply_message(&mut m,"btcusdt@depth20@100ms",&json!({"lastUpdateId":2,"bids":[["99","2"]],"asks":[["101","3"]]}));
         assert!(m.fresh());
         apply_message(&mut m,"btcusdt@kline_5m",&json!({"k":{"t":100,"o":"99","h":"102","l":"98","c":"101","v":"12.1","x":true}}));
@@ -542,6 +618,7 @@ mod feed_tests {
         let rest_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rest=format!("http://{}",rest_listener.local_addr().unwrap());
         let rest_router=Router::new()
+            .route("/api/v3/exchangeInfo",get(||async {Json(crate::instrument::fixture())}))
             .route("/api/v3/klines",get(||async {
                 Json(json!([[0,"100","101","99","100","5",60000]]))
             }))
@@ -568,7 +645,7 @@ mod feed_tests {
             let rest=rest.clone();
             let ws_base=ws_base.clone();
             let task=tokio::spawn(async move {
-                binance_session(&engine,&sel,generation,&reqwest::Client::new(),&rest,&ws_base).await
+                binance_session(&engine,&sel,generation,&reqwest::Client::new(),&rest,&ws_base,None).await
             });
             let (stream,_)=timeout(Duration::from_secs(5),ws_listener.accept()).await.unwrap().unwrap();
             let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -581,6 +658,7 @@ mod feed_tests {
             {
                 let engine=shared.lock().unwrap();
                 assert_eq!(engine.market.last_book_id,Some(102));
+                assert_eq!(engine.market.instrument.as_ref().unwrap().quantity_step,Decimal::new(1,5));
                 assert_eq!(engine.market.book.bids[0].quantity,Decimal::from(7));
             }
             // The missing ID 103 must cause the feed to invalidate the book.
@@ -590,6 +668,7 @@ mod feed_tests {
             let engine=shared.lock().unwrap();
             assert!(!engine.market.fresh());
             assert!(engine.market.book.bids.is_empty());
+            assert!(engine.market.instrument.is_none());
             assert_eq!(engine.market.selection.source,Source::Binance);
         }
         rest_task.abort();
