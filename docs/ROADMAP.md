@@ -3,7 +3,7 @@
 ## 0.2 — Windows paper workstation
 
 - Windows desktop window and browser launchers using the same Rust engine, local configuration and embedded interface.
-- Public Binance history and selected-market trades, partial depth and candles. Explicit synthetic mode with separate persistent paper balances.
+- Public Binance history and selected-market trades, synchronized depth and candles. Explicit synthetic mode with separate persistent paper balances.
 - One chart with candles, line view, zoom, pan, horizontal levels, moving averages, volume, VWAP, Bollinger bands, RSI, MACD and historical stepping.
 - Timestamped watchlist and searchable 24-hour USDT screener.
 - Market-order simulation with depth-aware percentage sizing, Max, cash and holdings checks, fee estimates and saved fills.
