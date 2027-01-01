@@ -23,9 +23,9 @@ use std::{sync::{Arc,Mutex}, str::FromStr};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use automation::Automation;
 
-pub struct Engine { market:Market, demo:Account, binance:Account, automation:Automation }
+pub struct Engine { market:Market, demo:Account, binance:Account, automation:Automation, paper_error:Option<String> }
 impl Engine {
-    fn new(sel:Selection,demo:Account,binance:Account)->Self { Self {market:Market::new(sel,market::now_ms()),demo,binance,automation:Automation::default()} }
+    fn new(sel:Selection,demo:Account,binance:Account)->Self { Self {market:Market::new(sel,market::now_ms()),demo,binance,automation:Automation::default(),paper_error:None} }
     fn account_mut(&mut self,source:Source)->&mut Account { match source {Source::Demo=>&mut self.demo,Source::Binance=>&mut self.binance} }
     fn account(&self,source:Source)->&Account { match source {Source::Demo=>&self.demo,Source::Binance=>&self.binance} }
 }
@@ -65,7 +65,7 @@ struct Cursor {
     fill: Option<u64>,
 }
 async fn snapshot(State(app):State<App>, Query(cursor):Query<Cursor>)->Json<Value> {
-    let (m,account,automation,tail,same_fills,fill_id)={
+    let (m,account,automation,tail,same_fills,fill_id,paper_error)={
         let e=app.engine.lock().expect("engine lock");
         let a = e.account(e.market.selection.source);
         let same = cursor.generation == Some(e.market.generation);
@@ -74,11 +74,11 @@ async fn snapshot(State(app):State<App>, Query(cursor):Query<Cursor>)->Json<Valu
         let mut m = e.market.clone();
         if m.selection.source==Source::Demo {m.research_bars=m.candles.iter().filter(|c|c.closed).count();}
         if tail { m.candles = vec![*m.candles.last().unwrap()]; }
-        (m, a.snapshot(!same_fills), e.automation.clone(), tail, same_fills, a.fill_id())
+        (m, a.snapshot(!same_fills), e.automation.clone(), tail, same_fills, a.fill_id(),e.paper_error.clone())
     };
     let age=m.last_book.map(|t|t.elapsed().as_millis() as u64);
     let fresh=m.fresh();
-    Json(json!({"tail":tail,"same_fills":same_fills,"fill_id":fill_id,"market":m,"fresh":fresh,"book_age_ms":age,"account":account,"automation":automation,
+    Json(json!({"tail":tail,"same_fills":same_fills,"fill_id":fill_id,"market":m,"fresh":fresh,"book_age_ms":age,"account":account,"automation":automation,"paper_error":paper_error,
         "symbols":market::SYMBOLS,"intervals":market::INTERVALS,"fee_bps":paper::FEE_BPS,"max_order_notional":paper::MAX_ORDER_NOTIONAL}))
 }
 async fn select_market(State(app):State<App>,headers:HeaderMap,Json(sel):Json<Selection>)->Result<Json<Value>,ApiError> {
@@ -88,6 +88,7 @@ async fn select_market(State(app):State<App>,headers:HeaderMap,Json(sel):Json<Se
     let mut e=app.engine.lock().expect("engine lock");
     if e.market.selection==sel { return Ok(Json(json!({"generation":e.market.generation}))); }
     e.automation.stop("Market selection changed; automation stopped");
+    e.paper_error=None;
     let generation=e.market.generation+1;
     e.market=Market::new(sel.clone(),generation);
     app.config.send_replace((sel,generation));
@@ -100,7 +101,7 @@ struct Order {
     use_max:bool,
 }
 #[derive(Deserialize)]
-struct MaxOrder { side:Side, generation:u64, #[serde(default="full_percent")] percent:u32 }
+struct MaxOrder { side:Side, generation:u64, #[serde(default="full_percent")] percent:u32, limit_price:Option<String> }
 fn full_percent()->u32 {100}
 async fn max_order(State(app):State<App>,headers:HeaderMap,Json(req):Json<MaxOrder>)->Result<Json<Value>,ApiError>{
     guard(&headers)?;
@@ -110,6 +111,13 @@ async fn max_order(State(app):State<App>,headers:HeaderMap,Json(req):Json<MaxOrd
     let m=&e.market;
     let rules=m.instrument.as_ref().ok_or_else(||err("Instrument metadata unavailable"))?;
     let account=e.account(m.selection.source);
+    if let Some(price)=req.limit_price {
+        let price=Decimal::from_str(&price).map_err(|_|err("Enter a decimal limit price"))?;
+        let limit=rules.limit.as_ref().ok_or_else(||err("Limit orders unavailable for this instrument"))?;
+        limit.validate_price(price).map_err(err)?;
+        let qty=account.max_limit_quantity(&m.selection.symbol,req.side,price,limit,req.percent);
+        return Ok(Json(json!({"quantity":qty.to_string()})));
+    }
     let maximum=account.max_quantity(&m.selection.symbol,req.side,&m.book,rules);
     let qty=account.permitted_fraction(&m.selection.symbol,req.side,&m.book,rules,maximum,Decimal::new(req.percent as i64,2));
     Ok(Json(json!({"quantity":qty.to_string()})))
@@ -126,14 +134,14 @@ fn prepare_fill(e:&Engine,side:Side,qty:Decimal,generation:u64)->Result<(Source,
 }
 // All order/control callers hold the execution gate. Persist outside the feed lock;
  // commit the resulting account only after the durable write succeeds.
-async fn commit_fill(app:&App,source:Source,mut account:Account)->Result<(),String>{
+async fn commit_account(app:&App,source:Source,mut account:Account)->Result<(),String>{
     let store=app.store.clone();let persisted=account.clone();
     tokio::task::spawn_blocking(move||store.save(source,&persisted)).await.map_err(|e|e.to_string())??;
     let mut e=app.engine.lock().expect("engine lock");
     if e.market.selection.source==source && e.market.fresh(){
         if let Some(mark)=e.market.book.mid(){account.mark(&e.market.selection.symbol,mark);}
     }
-    *e.account_mut(source)=account;Ok(())
+    *e.account_mut(source)=account;e.paper_error=None;Ok(())
 }
 async fn paper_order(State(app):State<App>,headers:HeaderMap,Json(order):Json<Order>)->Result<Json<paper::Fill>,ApiError>{
     guard(&headers)?;
@@ -155,9 +163,80 @@ async fn paper_order(State(app):State<App>,headers:HeaderMap,Json(order):Json<Or
         } else { qty };
         prepare_fill(&e,order.side,size,order.generation).map_err(err)?
     };
-    commit_fill(&app,source,account).await.map_err(err)?;
+    commit_account(&app,source,account).await.map_err(err)?;
     Ok(Json(fill))
     }).await.map_err(|e|err(e.to_string()))?
+}
+#[derive(Deserialize)]
+struct LimitRequest {side:Side,quantity:String,price:String,generation:u64,#[serde(default)]use_max:bool}
+async fn paper_limit(State(app):State<App>,headers:HeaderMap,Json(req):Json<LimitRequest>)->Result<Json<paper::LimitOrder>,ApiError>{
+    guard(&headers)?;
+    let qty=Decimal::from_str(&req.quantity).map_err(|_|err("Enter a decimal quantity"))?;
+    let price=Decimal::from_str(&req.price).map_err(|_|err("Enter a decimal limit price"))?;
+    tokio::spawn(async move {
+        let _gate=app.execution.lock().await;
+        let (source,account,order)={
+            let e=app.engine.lock().expect("engine lock");
+            let m=&e.market;
+            if m.generation!=req.generation || !m.fresh(){return Err(err("Market selection changed or order book is stale"));}
+            if e.automation.running{return Err(err("Stop automation before placing paper orders"));}
+            let rules=m.instrument.as_ref().and_then(|r|r.limit.as_ref()).ok_or_else(||err("Limit orders unavailable for this instrument"))?;
+            let mut account=e.account(m.selection.source).clone();
+            let qty=if req.use_max {
+                rules.validate_price(price).map_err(err)?;
+                qty.min(account.max_limit_quantity(&m.selection.symbol,req.side,price,rules,100))
+            } else {qty};
+            let order=account.place_limit(&m.selection.symbol,req.side,qty,price,rules).map_err(err)?;
+            (m.selection.source,account,order)
+        };
+        commit_account(&app,source,account).await.map_err(err)?;
+        Ok(Json(order))
+    }).await.map_err(|e|err(e.to_string()))?
+}
+#[derive(Deserialize)]
+struct CancelRequest {id:u64,generation:u64}
+async fn paper_cancel(State(app):State<App>,headers:HeaderMap,Json(req):Json<CancelRequest>)->Result<Json<paper::LimitOrder>,ApiError>{
+    guard(&headers)?;
+    tokio::spawn(async move {
+        let _gate=app.execution.lock().await;
+        let (source,account,order)={
+            let e=app.engine.lock().expect("engine lock");
+            if e.market.generation!=req.generation{return Err(err("Market selection changed; review open orders again"));}
+            let source=e.market.selection.source;
+            let mut account=e.account(source).clone();
+            let order=account.cancel_limit(req.id).map_err(err)?;
+            (source,account,order)
+        };
+        commit_account(&app,source,account).await.map_err(err)?;
+        Ok(Json(order))
+    }).await.map_err(|e|err(e.to_string()))?
+}
+async fn resting_loop(app:App){
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _gate=app.execution.lock().await;
+        let candidate={
+            let mut e=app.engine.lock().expect("engine lock");
+            let m=&e.market;
+            let source=m.selection.source;
+            if !m.fresh() || e.automation.running || !e.account(source).has_orders_for(&m.selection.symbol){continue;}
+            let Some(rules)=m.instrument.as_ref().and_then(|r|r.limit.as_ref()) else{continue};
+            let Some(id)=m.last_book_id else{continue};
+            let mut account=e.account(source).clone();
+            match account.match_limit(&m.selection.symbol,&m.book,(m.generation,id),rules){
+                Ok(Some(_))=>Some((source,account)),
+                Ok(None)=>None,
+                Err(message)=>{e.paper_error=Some(message);None}
+            }
+        };
+        if let Some((source,account))=candidate {
+            if let Err(message)=commit_account(&app,source,account).await {
+                app.engine.lock().expect("engine lock").paper_error=Some(format!("Resting order not committed: {message}"));
+                drop(_gate);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
 }
 #[derive(Deserialize)]
 struct Backtest { generation:u64, #[serde(flatten)] rules:research::Rules, #[serde(flatten)] assumptions:research::Assumptions }
@@ -189,6 +268,7 @@ async fn start_automation(State(app):State<App>,headers:HeaderMap,Json(req):Json
     let mut e=app.engine.lock().expect("engine lock");
     if e.automation.running{return Err(err("Automation already running"));}
     if !e.market.fresh()||e.market.generation!=req.generation{return Err(err("Choose a connected market"));}
+    if e.account(e.market.selection.source).has_open_orders(){return Err(err("Cancel open paper limit orders before starting automation"));}
     if e.account(e.market.selection.source).quantity(&e.market.selection.symbol)>Decimal::ZERO{return Err(err("Close the current market's manual paper position before starting automation"));}
     let closed=e.market.research_history().iter().filter(|c|c.closed).count();
     if closed<req.rules.warmup(){return Err(err("Not enough closed candles"));}
@@ -246,7 +326,7 @@ async fn automation_loop(app:App){
             }
         };
         let (source,account,fill)=candidate;
-        let result=commit_fill(&app,source,account).await;
+        let result=commit_account(&app,source,account).await;
         let mut e=app.engine.lock().expect("engine lock");
         match result {
             Ok(())=>{e.automation.executions+=1;e.automation.message=format!("Simulated {:?} {} {}",fill.side,fill.quantity,fill.symbol);},
@@ -287,9 +367,11 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     let data_dir = state.store.directory().to_owned();
     let shutdown_state = state.clone();
     let automation_task = tokio::spawn(automation_loop(state.clone()));
+    let resting_task=tokio::spawn(resting_loop(state.clone()));
     let app=Router::new().route("/",get(index)).route("/style.css",get(css)).route("/app.js",get(js))
         .route("/api/state",get(snapshot)).route("/api/select",post(select_market))
         .route("/api/paper/orders",post(paper_order)).route("/api/paper/max",post(max_order))
+        .route("/api/paper/limit",post(paper_limit)).route("/api/paper/cancel",post(paper_cancel))
         .route("/api/backtest",post(backtest)).route("/api/optimize",post(optimize))
         .route("/api/automation/start",post(start_automation)).route("/api/automation/stop",post(stop_automation))
         .route("/api/screener",get(market_screener))
@@ -311,6 +393,7 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     {
         let _gate = shutdown_state.execution.lock().await;
         automation_task.abort();
+        resting_task.abort();
     }
     // Idle WebView and external browser connections can otherwise keep the
     // process alive after the owner has closed the terminal.

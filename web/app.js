@@ -6,7 +6,7 @@ const NAMES={BTC:'Bitcoin',ETH:'Ethereum',SOL:'Solana',BNB:'BNB',XRP:'XRP'};
 let state=null, selected={source:'binance',symbol:'BTCUSDT',interval:'5m'}, targetGeneration=0;
 let busySelection=false, busyOrder=false, busyResearch=false, online=false, side='buy', page='market', report=null, lastGeneration=0, pollVersion=0;
 let chartMode='candles', showSma=true, showEma=false, showVolume=true, visibleCount=110, offset=0, pointer=null, drag=null;
-let busyMax=false,busyAuto=false,showBoll=false,showVwap=false,oscMode='',levels=[],levelMode=false,axis=null;
+let orderType='market',busyMax=false,busyAuto=false,showBoll=false,showVwap=false,oscMode='',levels=[],levelMode=false,axis=null;
 let replay=null,screenData=null,screenBusy=false,screenRequested=0,optimized=null;
 let sizeVersion=0, maxInput=null, fullChart=false, tradesView=false, cachedFills=null;
 // Reuse locale formatters across book rows and pointer redraws.
@@ -42,15 +42,17 @@ async function api(path,body){
 }
 function actionAvailability(){
   const fresh=online&&state?.fresh&&!busySelection;
-  const blocked=!fresh||busyMax||busyOrder||busyAuto||!!replay||!!state?.automation?.running;
+  const limitUnavailable=orderType==='limit'&&(!state?.market.instrument?.limit||!(Number($('limitPrice').value)>0));
+  const blocked=!fresh||busyMax||busyOrder||busyAuto||!!replay||!!state?.automation?.running||limitUnavailable;
   $('submitOrder').disabled=blocked;
   $('maxQuantity').disabled=blocked;
   document.querySelectorAll('[data-percent]').forEach(b=>b.disabled=blocked);
   $('quantity').disabled=busyOrder;
+  $('orderType').disabled=busyOrder; $('limitPrice').disabled=busyOrder;
   $('buySide').disabled=$('sellSide').disabled=busyOrder;
   $('runTest').disabled=!online||busySelection||busyResearch||!((state?.market.research_bars??state?.market.candles.filter(c=>c.closed).length)>3);
   $('runOptimize').disabled=$('runTest').disabled;
-  $('startAuto').disabled=!fresh||busyAuto||!!replay||!!state?.automation?.running;
+  $('startAuto').disabled=!fresh||busyAuto||!!replay||!!state?.automation?.running||!!state?.account.open_orders?.length;
   $('stopAuto').disabled=busyAuto||!online||!state?.automation?.running;
   $('quickStop').disabled=$('stopAuto').disabled;
   $('replayToggle').disabled=busyAuto||busyOrder||!!state?.automation?.running||!state?.market.candles.length;
@@ -100,13 +102,13 @@ async function changeSelection(change){
   const next={...selected,...change};if(next.source==='demo'&&!SYMBOLS.includes(next.symbol))next.symbol='BTCUSDT';
   try{
     const res=await api('/api/select',next);
-    targetGeneration=res.generation;resetSize(true);selected=next;screenRequested=0;
+    targetGeneration=res.generation;resetSize(true);$('limitPrice').value='';selected=next;screenRequested=0;
     $('autoBanner').hidden=true;set('priceMove','Awaiting data');set('timing','Market update —');
     set('bookAge','—');set('frameTime','—');set('connectionDetail','Switching market');state=null;report=null;optimized=null;levels=[];exitReplay();pointer=null;offset=0;renderControls();estimate();draw();drawResearch();if(page==='screener')loadScreener();
     $('chartEmpty').hidden=false;set('chartEmpty','Waiting for candle history');set('status','Connecting');
     set('price','—');set('rangeHigh','—');set('rangeLow','—');set('spread','—');set('midPrice','—');set('bookSpread','Spread —');
     set('chartReadout','Waiting for selected market');$('asks').innerHTML='';$('bids').innerHTML='';$('marketTrades').innerHTML='';
-    set('equity','—');set('cash','—');set('realized','—');set('fees','—');$('positions').innerHTML='';$('fills').innerHTML='';
+    set('equity','—');set('cash','—');set('realized','—');set('fees','—');$('positions').innerHTML='';$('fills').innerHTML='';$('openOrders').innerHTML='';set('openOrderStatus','');set('orderCount','0');
     set('positionCount','0');set('fillCount','0');status('orderStatus','Awaiting fresh market data');status('researchStatus','Awaiting closed candles');
   }catch(e){notice(e.message);$('source').value=selected.source;}
   finally{busySelection=false;actionAvailability();}
@@ -157,6 +159,17 @@ function renderPortfolio(a){
     return [esc(s),raw(q,8),priceFmt(c/q),priceFmt(mark)+(stale?' · last':''),
       '<span class="'+(pnl>=0?'positive':'negative')+'">'+(pnl>0?'+':'')+fmt(pnl)+'</span>'];
   }));
+  const orders=a.open_orders||[];
+  set('orderCount',orders.length);
+  const markup=table(['Market','Side','Limit price','Filled / total','Status',''],orders.map(o=>{
+    const active=o.symbol===selected.symbol&&state.fresh&&online;
+    const filled=Number(o.quantity)-Number(o.remaining);
+    return [esc(o.symbol),esc(o.side.toUpperCase()),raw(o.price,8),raw(filled,8)+' / '+raw(o.quantity,8),
+      '<span class="'+(active?'positive':'')+'">'+(active?'Working':'Paused')+'</span>',
+      '<button class="tool danger cancel-order" type="button" data-cancel-id="'+esc(o.id)+'">Cancel</button>'];
+  }));
+  if($('openOrders').innerHTML!==markup)$('openOrders').innerHTML=markup;
+  if(state?.paper_error)set('openOrderStatus',state.paper_error);
   if(cachedFills===a.fills)return;
   cachedFills=a.fills;
   $('fills').innerHTML=table(['UTC','Market','Side','Quantity','Avg fill','Fee','Realized'],a.fills.map(f=>[time(f.time),esc(f.symbol),'<span class="'+(f.side==='buy'?'positive':'negative')+'">'+esc(f.side.toUpperCase())+'</span>',raw(f.quantity,8),priceFmt(f.price),fmt(f.fee,4),fmt(f.realized)]));
@@ -188,17 +201,27 @@ function render(){
   renderAutomation();actionAvailability();
 }
 function estimate(){
-  const rules=state?.market.instrument;
+  const meta=state?.market.instrument;
+  const rules=orderType==='limit'?meta?.limit:meta;
+  $('limitPrice').step=meta?.limit?.price_tick&&Number(meta.limit.price_tick)>0?String(meta.limit.price_tick):'any';
   set('quantityStep',rules?String(rules.quantity_step):'—');
   const cap=Math.min(Number(state?.max_order_notional??2500),Number(rules?.max_notional??Infinity));
   set('orderLimit',(rules?raw(rules.min_notional,8)+'–':'')+raw(cap,8)+' USDT');
   $('quantity').step=rules?String(rules.quantity_step):'any';
   $('quantity').min=rules?String(rules.quantity_step):'0.00000001';
   $('quantity').max=rules?String(rules.max_quantity):'1000000';
-  const available=side==='buy'?state?.account.cash:state?.account.positions[selected.symbol]?.quantity||'0';
+  const available=side==='buy'?(state?.account.available_cash??state?.account.cash):(state?.account.available_assets?.[selected.symbol]??state?.account.positions[selected.symbol]?.quantity??'0');
   set('availableLabel',side==='buy'?'Available USDT':'Available '+asset(selected.symbol));set('availableAmount',state?raw(available,8):'—');
   const q=Number($('quantity').value),levels=side==='buy'?state?.market.book.asks:state?.market.book.bids;
   set('estimatedFee','—');set('orderTotal','—');set('totalLabel',side==='buy'?'Est. cost':'Est. proceeds');
+  if(orderType==='limit'){
+    const p=Number($('limitPrice').value);
+    set('totalLabel',side==='buy'?'Max reserved':'Min proceeds');
+    if(!online||!state?.fresh||!rules||!(q>0&&p>0)){set('estimated','—');return;}
+    const total=q*p,fee=total*state.fee_bps/10000;
+    set('estimated',fmt(total)+' USDT');set('estimatedFee',raw(fee,8)+' USDT');
+    set('orderTotal',fmt(side==='buy'?total+fee:total-fee)+' USDT');return;
+  }
   if(!online||!state?.fresh||!levels||!q||q<=0){set('estimated','—');return;}
   let remaining=q,total=0;
   for(const l of levels){const take=Math.min(remaining,Number(l.quantity));total+=take*Number(l.price);remaining-=take;if(remaining<=1e-10)break;}
@@ -245,21 +268,42 @@ function renderScreener(){
 }
 $('refreshScreen').addEventListener('click',loadScreener);$('screenSearch').addEventListener('input',renderScreener);$('screenSort').addEventListener('change',renderScreener);
 $('screenResults').addEventListener('click',async e=>{const b=e.target.closest('[data-screen-symbol]');if(b){await changeSelection({source:'binance',symbol:b.dataset.screenSymbol});showPage('market');}});
-document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>{
-  document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('active',x===b));$('positions').hidden=b.dataset.tab!=='positions';$('fills').hidden=b.dataset.tab!=='fills';
-}));
+function portfolioTab(tab){
+  document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));
+  ['positions','orders','fills'].forEach(id=>$(id).hidden=id!==tab);
+}
+document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>portfolioTab(b.dataset.tab)));
+$('openOrders').addEventListener('click',async e=>{
+  const button=e.target.closest('[data-cancel-id]');
+  if(!button||!online||!state||busyOrder||busySelection)return;
+  busyOrder=true;actionAvailability();
+  try{
+    const order=await api('/api/paper/cancel',{id:Number(button.dataset.cancelId),generation:state.market.generation});
+    status('openOrderStatus','Cancelled #'+order.id+' · remaining reserve released.','success');
+  }catch(e){status('openOrderStatus',e.message,'error');}
+  finally{busyOrder=false;actionAvailability();}
+});
 function resetSize(clear=false){
   sizeVersion++;maxInput=null;
   if(clear)$('quantity').value='';
   $('maxQuantity').classList.toggle('active',false);
   document.querySelectorAll('[data-percent]').forEach(b=>b.classList.toggle('active',false));
 }
+function updateOrderLabel(){set('submitOrder',orderType==='limit'?'Place '+side+' limit':'Simulate '+side);}
+function pickOrderType(next){
+  orderType=next==='limit'?'limit':'market';
+  $('orderType').value=orderType;$('limitPriceRow').hidden=orderType!=='limit';
+  $('limitPrice').required=orderType==='limit';resetSize(true);updateOrderLabel();estimate();actionAvailability();
+  status('orderStatus',orderType==='limit'?'Limit orders reserve funds until filled or cancelled.':'Paper orders use current visible depth.');
+}
+$('orderType').addEventListener('change',e=>pickOrderType(e.target.value));
+$('limitPrice').addEventListener('input',()=>{resetSize();estimate();actionAvailability();});
 function pickSide(next){
   if(side!==next)resetSize(maxInput!=null);
   side=next;const buy=side==='buy';
   $('buySide').classList.toggle('active',buy);$('sellSide').classList.toggle('active',!buy);
   $('buySide').setAttribute('aria-pressed',String(buy));$('sellSide').setAttribute('aria-pressed',String(!buy));
-  $('submitOrder').className='primary '+side;set('submitOrder','Simulate '+side);estimate();
+  $('submitOrder').className='primary '+side;updateOrderLabel();estimate();
   status('orderStatus',state?.fresh?'Paper orders use current visible depth.':'Awaiting fresh market data');
 }
 $('buySide').addEventListener('click',()=>pickSide('buy'));
@@ -270,7 +314,7 @@ async function sizeOrder(percent){
   resetSize();busyMax=true;actionAvailability();
   const generation=state.market.generation,requestedSide=side,version=sizeVersion;
   try{
-    const result=await api('/api/paper/max',{side:requestedSide,generation,percent});
+    const result=await api('/api/paper/max',{side:requestedSide,generation,percent,...(orderType==='limit'?{limit_price:$('limitPrice').value}:{})});
     if(version!==sizeVersion||state?.market.generation!==generation||replay||!state.fresh||!online)return;
     const value=String(result.quantity);
     $('quantity').value=value==='0'?'':value;estimate();
@@ -278,7 +322,7 @@ async function sizeOrder(percent){
     maxInput=$('quantity').value;
     $('maxQuantity').classList.toggle('active',percent===100);
     document.querySelectorAll('[data-percent]').forEach(b=>b.classList.toggle('active',Number(b.dataset.percent)===percent));
-    status('orderStatus',percent+'% of permitted size. Quantity may decrease if the book changes.');
+    status('orderStatus',percent+'% of permitted size. Quantity may decrease before submission.');
   }catch(e){if(version===sizeVersion)status('orderStatus',e.message,'error');}
   finally{busyMax=false;actionAvailability();}
 }
@@ -288,7 +332,13 @@ $('orderForm').addEventListener('submit',async e=>{
   e.preventDefault();if(busyMax||busyOrder||!state?.fresh||!online||busySelection||replay||state.automation?.running)return;
   busyOrder=true;actionAvailability();status('orderStatus','Simulating against the current depth snapshot…');
   const generation=state.market.generation;
-  try{const fill=await api('/api/paper/orders',{side,quantity:$('quantity').value,use_max:maxInput===$('quantity').value,generation});if(state?.market.generation===generation){resetSize(true);estimate();status('orderStatus','Filled '+raw(fill.quantity,8)+' '+asset(fill.symbol)+' at '+priceFmt(fill.price)+' USDT (simulated).','success');}}
+  try{
+    if(orderType==='limit'){
+      const order=await api('/api/paper/limit',{side,quantity:$('quantity').value,price:$('limitPrice').value,use_max:maxInput===$('quantity').value,generation});
+      if(state?.market.generation===generation){resetSize(true);estimate();portfolioTab('orders');status('orderStatus','Limit #'+order.id+' accepted. See Open orders and Fill history.','success');}
+      return;
+    }
+    const fill=await api('/api/paper/orders',{side,quantity:$('quantity').value,use_max:maxInput===$('quantity').value,generation});if(state?.market.generation===generation){resetSize(true);estimate();status('orderStatus','Filled '+raw(fill.quantity,8)+' '+asset(fill.symbol)+' at '+priceFmt(fill.price)+' USDT (simulated).','success');}}
   catch(e){status('orderStatus',e.message,'error');}finally{busyOrder=false;actionAvailability();}
 });
 function ruleFields(auto=false){

@@ -188,3 +188,24 @@ test('optimizer uses the unseen part of the series for performance and export',a
  assert.equal(calls.at(-1).url,'/api/optimize');assert.match(e.researchMetrics.innerHTML,/9,012.34 USDT/);
  assert.match(e.optimizerResults.innerHTML,/88.00%/);assert.equal(e.exportResults.disabled,false);
 });
+
+test('limit sizes by entered price, displays reservations, submits and cancels',async()=>{
+ const {elements:e,run,queues,calls}=setup();
+ run("state.market.instrument={limit:{quantity_step:'0.01',price_tick:'0.01',min_notional:'5',max_quantity:'100'}};state.account.available_cash='9000';");
+ run("pickOrderType('limit')");
+ assert.equal(e.submitOrder.disabled,true);assert.equal(e.availableAmount.textContent,'9,000');
+ e.limitPrice.value='100';e.limitPrice.listeners.input();assert.equal(e.submitOrder.disabled,false);
+ queues.push({body:{quantity:'1.25'}});
+ await e.maxQuantity.listeners.click();
+ assert.equal(JSON.parse(calls.at(-1).options.body).limit_price,'100');
+ assert.equal(e.quantity.value,'1.25');assert.equal(e.orderTotal.textContent,'125.13 USDT');
+ queues.push({body:{id:41,quantity:'1.25',remaining:'1.25',price:'100'}});
+ await e.orderForm.listeners.submit({preventDefault(){}});
+ assert.equal(calls.at(-1).url,'/api/paper/limit');
+ run("state.account.open_orders=[{id:41,symbol:'ETHUSDT',side:'buy',quantity:'1.25',remaining:'0.5',price:'100'}];render();");
+ assert.match(e.openOrders.innerHTML,/Paused/);assert.match(e.openOrders.innerHTML,/0.75/);assert.equal(e.startAuto.disabled,true);
+ queues.push({body:{id:41}});
+ await e.openOrders.listeners.click({target:{closest:()=>({dataset:{cancelId:'41'}})}});
+ assert.equal(calls.at(-1).url,'/api/paper/cancel');
+ assert.equal(JSON.parse(calls.at(-1).options.body).id,41);
+});

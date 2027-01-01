@@ -17,6 +17,7 @@ WEB = Path(__file__).resolve().parents[1] / "web"
 selection = {"source": "binance", "symbol": "BTCUSDT", "interval": "5m"}
 generation = 1
 fills = []
+orders = []
 positions = {}
 cash = 10000
 fresh = True
@@ -34,8 +35,8 @@ def snapshot():
         last=close
     px = candles[-1]["close"]
     book = {k:[{"price":str(px*(1+s*.00008*i)), "quantity":str(i*0.05+0.2)} for i in range(1,21)] for k,s in [("bids",-1),("asks",1)]}
-    return {"market":{"selection":selection,"generation":generation,"candles":candles,"instrument":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"10","max_notional":None},"research_bars":299,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
-            "automation":automation,"fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills},"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
+    return {"market":{"selection":selection,"generation":generation,"candles":candles,"instrument":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"10","max_notional":None,"limit":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"100","max_notional":None,"price_tick":"0.01"}},"research_bars":299,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
+            "automation":automation,"fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills,"open_orders":orders,"available_cash":str(cash-sum(float(o["remaining"])*float(o["price"])*1.001 for o in orders if o["side"]=="buy"))},"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -60,6 +61,16 @@ class Handler(SimpleHTTPRequestHandler):
             return self.respond({"generation":generation})
         if self.path=="/api/paper/max":
             return self.respond({"quantity":str((Decimal("0.04" if body["side"]=="buy" else "0.01") * Decimal(body.get("percent", 100))/100).normalize())})
+        if self.path=="/api/paper/limit":
+            assert body["generation"]==generation
+            order=dict(id=77,time=int(time.time()*1000),symbol=selection["symbol"],side=body["side"],quantity=body["quantity"],remaining=body["quantity"],price=body["price"])
+            orders.append(order)
+            return self.respond(order)
+        if self.path=="/api/paper/cancel":
+            assert body["generation"]==generation
+            order=next(o for o in orders if o["id"]==body["id"])
+            orders.remove(order)
+            return self.respond(order)
         if self.path=="/api/automation/start":
             automation.update(running=True,market=selection["symbol"],rules=body,message="Waiting",loss_limit=body["loss_limit"])
             return self.respond(automation)
@@ -114,6 +125,24 @@ def main():
                 if os.environ.get("TERMINAL_SCREENSHOT") and width in (1366,390):
                     page.screenshot(path=f"layout-{width}.png",full_page=True)
             page.set_viewport_size({"width":1366,"height":768})
+            page.locator("#orderType").select_option("limit")
+            assert page.locator("#submitOrder").is_disabled()
+            page.locator("#limitPrice").fill("90000")
+            assert page.locator("#submitOrder").is_enabled()
+            for width,height in [(1366,768),(1280,720),(390,844)]:
+                page.set_viewport_size({"width":width,"height":height})
+                assert page.locator("#orderPanel").evaluate("x=>x.scrollWidth<=x.clientWidth+1 && x.scrollHeight<=x.clientHeight+1"),(width,"limit")
+                assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth"),width
+            page.set_viewport_size({"width":1366,"height":768})
+            page.locator("#quantity").fill("0.01")
+            page.locator("#submitOrder").click()
+            page.locator("#openOrders [data-cancel-id='77']").wait_for()
+            assert page.locator("#orderCount").inner_text()=="1"
+            assert page.locator("#startAuto").is_disabled()
+            page.locator("#openOrders [data-cancel-id='77']").click()
+            page.wait_for_function("document.querySelector('#orderCount').textContent==='0'")
+            page.locator("#orderType").select_option("market")
+            assert not page.locator("#limitPriceRow").is_visible()
             page.locator("#showTape").click()
             assert page.locator("#marketTrades").is_visible()
             page.locator("#showBook").click()

@@ -14,13 +14,55 @@ pub struct InstrumentRules {
     pub max_quantity: Decimal,
     pub min_notional: Decimal,
     pub max_notional: Option<Decimal>,
+    pub limit: Option<LimitRules>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LimitRules {
+    pub price_tick:Decimal,
+    pub min_price:Decimal,
+    pub max_price:Decimal,
+    pub quantity_step:Decimal,
+    pub min_quantity:Decimal,
+    pub max_quantity:Decimal,
+    pub min_notional:Decimal,
+    pub max_notional:Option<Decimal>,
+}
+impl LimitRules {
+    fn demo()->Self {
+        Self {price_tick:Decimal::new(1,8),min_price:Decimal::new(1,8),max_price:Decimal::from(1_000_000_000_i64),
+            quantity_step:Decimal::new(1,8),min_quantity:Decimal::new(1,8),max_quantity:Decimal::from(crate::paper::MAX_QUANTITY),
+            min_notional:Decimal::ZERO,max_notional:None}
+    }
+    pub fn validate_price(&self,p:Decimal)->Result<(),String>{
+        if p<=Decimal::ZERO || p.normalize().scale()>8 || p<self.min_price || p>self.max_price ||
+            (!self.price_tick.is_zero() && p%self.price_tick!=Decimal::ZERO) {
+            return Err(format!("Limit price must be in [{}, {}], on tick {} (up to eight decimals)",self.min_price,self.max_price,self.price_tick));
+        }
+        Ok(())
+    }
+    pub fn floor_quantity(&self,q:Decimal)->Decimal {
+        if q<=Decimal::ZERO {Decimal::ZERO} else {(q-q%self.quantity_step).normalize()}
+    }
+    pub fn validate(&self,q:Decimal,p:Decimal)->Result<(),String>{
+        self.validate_price(p)?;
+        if q<self.min_quantity || q>self.max_quantity || q.normalize().scale()>8 || q%self.quantity_step!=Decimal::ZERO {
+            return Err(format!("Limit quantity must be between {} and {}, in steps of {}",self.min_quantity,self.max_quantity,self.quantity_step));
+        }
+        let value=q.checked_mul(p).ok_or("Order value overflow")?;
+        if value<self.min_notional || self.max_notional.is_some_and(|max|value>max) {
+            return Err("Limit order value violates instrument notional bounds".into());
+        }
+        Ok(())
+    }
+}
+
 
 impl InstrumentRules {
     pub fn demo() -> Self {
         Self { price_tick: Decimal::new(1,8), quantity_step: Decimal::new(1,8),
             min_quantity: Decimal::new(1,8), max_quantity: Decimal::from(crate::paper::MAX_QUANTITY),
-            min_notional: Decimal::ZERO, max_notional: None }
+            min_notional: Decimal::ZERO, max_notional: None, limit:Some(LimitRules::demo()) }
     }
 
     pub fn from_exchange_info(value: &Value, symbol: &str) -> Result<Self,String> {
@@ -35,6 +77,9 @@ impl InstrumentRules {
         let filters = s["filters"].as_array().ok_or("Missing symbol filters")?;
         let mut rules=Self::demo();
         rules.quantity_step=Decimal::new(1,precision);
+        let mut limit=LimitRules::demo();
+        limit.quantity_step=rules.quantity_step;
+        let supports_limit=s["orderTypes"].as_array().is_some_and(|a|a.iter().any(|t|t.as_str()==Some("LIMIT")));
         let mut seen=std::collections::BTreeSet::new();
         for f in filters {
             let kind=f["filterType"].as_str().ok_or("Missing filter type")?;
@@ -42,7 +87,12 @@ impl InstrumentRules {
             match kind {
                 "PRICE_FILTER" => {
                     rules.price_tick=field(f,"tickSize")?;
-                    // A market order has no submitted price; tick is display metadata.
+                    limit.price_tick=rules.price_tick;
+                    let min=field(f,"minPrice")?;
+                    let max=field(f,"maxPrice")?;
+                    if max>Decimal::ZERO && max<min {return Err("Invalid price bounds".into());}
+                    limit.min_price=limit.min_price.max(min);
+                    if max>Decimal::ZERO {limit.max_price=limit.max_price.min(max);}
                 }
                 "LOT_SIZE" | "MARKET_LOT_SIZE" => {
                     let min=field(f,"minQty")?;
@@ -52,18 +102,27 @@ impl InstrumentRules {
                         return Err("Invalid LOT_SIZE".into());
                     }
                     if max>Decimal::ZERO && max<min {return Err("Invalid quantity bounds".into());}
+                    if kind=="LOT_SIZE" {
+                        limit.min_quantity=limit.min_quantity.max(min);
+                        limit.max_quantity=limit.max_quantity.min(max);
+                        limit.quantity_step=common_step(limit.quantity_step,step)?;
+                    }
                     rules.min_quantity=rules.min_quantity.max(min);
                     if max>Decimal::ZERO {rules.max_quantity=rules.max_quantity.min(max);}
                     if step>Decimal::ZERO { rules.quantity_step=common_step(rules.quantity_step,step)?; }
                 }
                 "MIN_NOTIONAL" => {
                     let min=field(f,"minNotional")?;
+                    limit.min_notional=limit.min_notional.max(min);
                     if flag(f,"applyToMarket")? {rules.min_notional=rules.min_notional.max(min);}
                 }
                 "NOTIONAL" => {
                     let min=field(f,"minNotional")?;
                     let max=field(f,"maxNotional")?;
                     if max<min {return Err("Invalid notional bounds".into());}
+                    limit.min_notional=limit.min_notional.max(min);
+                    if max.is_zero(){return Err("Invalid maximum notional".into());}
+                    limit.max_notional=Some(max);
                     if flag(f,"applyMinToMarket")? {rules.min_notional=rules.min_notional.max(min);}
                     if flag(f,"applyMaxToMarket")? {
                         if max.is_zero(){return Err("Invalid maximum notional".into());}
@@ -81,6 +140,12 @@ impl InstrumentRules {
             || rules.max_notional.is_some_and(|max| max<rules.min_notional) {
             return Err("No permitted simulated order size".into());
         }
+        limit.min_quantity=limit.min_quantity.max(limit.quantity_step);
+        if supports_limit && limit.min_price<=limit.max_price && limit.price_tick.normalize().scale()<=8
+            && limit.floor_quantity(limit.max_quantity)>=limit.min_quantity
+            && !limit.max_notional.is_some_and(|max|max<limit.min_notional) {
+            rules.limit=Some(limit);
+        } else {rules.limit=None;}
         Ok(rules)
     }
 
@@ -145,6 +210,11 @@ mod tests {
         assert_eq!(r.price_tick,Decimal::new(1,2));
         assert_eq!(r.min_notional,Decimal::from(5));
         assert_eq!(r.max_quantity,Decimal::from(10));
+        let l=r.limit.as_ref().unwrap();
+        assert_eq!(l.max_quantity,Decimal::from(9000));
+        assert_eq!(l.max_notional,Some(Decimal::from(10000)));
+        assert!(l.validate(Decimal::ONE,Decimal::new(10001,3)).is_err());
+        assert!(l.validate(Decimal::ONE,Decimal::from(100)).is_ok());
         assert!(r.validate_quantity(Decimal::new(123456,6)).is_err());
         assert_eq!(r.floor_quantity(Decimal::new(123456,6)),Decimal::new(12345,5));
     }

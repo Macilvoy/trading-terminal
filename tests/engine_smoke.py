@@ -54,6 +54,13 @@ def check(proc):
     assert not api(f"state?generation={gen-1}&revision=0&fill=0")["tail"]
     order = {"generation": gen, "side": "buy"}
     assert market["instrument"]["quantity_step"] == "0.00000001"
+    reserve=api("paper/limit", dict(order, price="1", quantity="100"))
+    reserved=api("state")["account"]
+    assert Decimal(reserved["reserved_cash"]) == Decimal("100.1")
+    assert Decimal(reserved["cash"]) == Decimal("10000")
+    assert Decimal(reserved["available_cash"]) == Decimal("9899.9")
+    api("paper/cancel", {"id":reserve["id"],"generation":gen})
+    assert Decimal(api("state")["account"]["reserved_cash"]) == 0
     size = api("paper/max", order)["quantity"]
     quarter = api("paper/max", dict(order, percent=25))["quantity"]
     assert Decimal(0) < Decimal(quarter) <= Decimal(size) / 4 + Decimal("0.0001")
@@ -74,6 +81,18 @@ def check(proc):
     research = dict(rules, capital=10000, fee_bps=10, slippage_bps=5)
     assert api("backtest", research)["bars"] >= 960
     assert api("optimize", research)["holdout_bars"] >= 290
+    # Crossing limit executes at visible asks, not at the submitted worse limit.
+    best = Decimal(api("state")["market"]["book"]["asks"][0]["price"])
+    price = str((best * 2).quantize(Decimal("0.00000001")))
+    crossing = api("paper/limit", dict(order, price=price, quantity="0.001"))
+    for _ in range(60):
+        a=api("state")["account"]
+        matching=[f for f in a["fills"] if f.get("order_id")==crossing["id"]]
+        if matching and not any(o["id"]==crossing["id"] for o in a["open_orders"]):break
+        time.sleep(.1)
+    else:raise AssertionError("Crossing limit did not fill")
+    assert sum(Decimal(f["quantity"]) for f in matching)==Decimal("0.001")
+    assert all(Decimal(f["price"])<=Decimal(price) for f in matching)
     new_gen = api("select", dict(market["selection"], symbol="ETHUSDT"))["generation"]
     assert new_gen != gen
     api("paper/orders", dict(order, quantity="0.001"), 400)
@@ -81,6 +100,7 @@ def check(proc):
     assert api("automation/start", dict(rules, generation=new_gen))["running"]
     api("paper/orders", dict(order, generation=new_gen, quantity="0.01"), 400)
     assert not api("automation/stop", {})["running"]
+    api("paper/limit", {"generation":new_gen,"side":"buy","price":"1","quantity":"100"})
 
 
 def main():
@@ -100,7 +120,12 @@ def main():
                     check(proc)
                 else:
                     state = wait_market(proc)
-                    assert len(state["account"]["fills"]) == 2
+                    assert len(state["account"]["fills"]) == 3
+                    assert len(state["account"]["open_orders"]) == 1
+                    assert state["account"]["open_orders"][0]["symbol"] == "ETHUSDT"
+                    assert Decimal(state["account"]["reserved_cash"]) == Decimal("100.1")
+                    api("paper/cancel",{"id":state["account"]["open_orders"][0]["id"],"generation":state["market"]["generation"]})
+                    assert Decimal(api("state")["account"]["reserved_cash"]) == 0
                     assert not state["automation"]["running"]
             finally:
                 proc.terminate()

@@ -267,3 +267,13 @@ footer b{color:var(--label);margin-left:4px}
   #orderForm{gap:5px}
   .side-selector{margin-top:12px}
 }
+
+#orderType{font-size:12px;padding:4px 7px;max-width:110px}
+.limit-price-row{display:flex;align-items:center;gap:7px;justify-content:space-between}
+.limit-price-row label{flex:1;white-space:nowrap}
+.limit-price-row input{width:47%;padding:6px 8px;font-size:13px}
+.working-grid:has(#limitPriceRow:not([hidden])){--desk:clamp(525px,calc(100dvh - 420px),870px)}
+.orders-note{padding:7px 16px;color:var(--muted);font-size:12px}
+.portfolio-tabs{gap:12px;flex-wrap:wrap}
+.portfolio-tabs .tab{white-space:nowrap}
+.cancel-order{padding:5px 8px}

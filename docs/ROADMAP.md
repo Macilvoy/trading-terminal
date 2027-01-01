@@ -22,6 +22,12 @@
 - Local cache of up to 10,000 contiguous closed public candles per market/interval, 32 recently written keys, and merge of the latest 1,000 REST candles on reconnect.
 - Reject missing/invalid instrument metadata and resynchronize on candle gaps; research never bridges missing candles. Longer historical backfill remains pending.
 
+## Paper execution — resting limit orders
+
+- Durable limit buys and sells, distinct spot limit price/quantity/notional filters, reserved balances and price-aware sizing.
+- Marketable fills at observed opposite depth with partial quantities, remainder tracking, cancellation and open-orders UI.
+- Selected-market-only matching; inactive markets pause and retain reserves. Stop orders, independent streams for all open markets and passive queue modeling remain pending.
+
 ## Next — data fidelity and reliability
 
 - Validate sustained feed load and repair gaps beyond the recent REST window.
@@ -32,7 +38,7 @@
 
 - Configurable indicator periods, saved chart layouts, annotations, price alerts and multiple panes.
 - Longer local history with reproducible datasets and walk-forward experiments.
-- Explicit simulated resting limit orders, cancellations, partial fills and liquidity assumptions.
+- Stop orders, trailing stops and more realistic passive liquidity/queue assumptions.
 - Optional local research assistance outside the trading loop.
 
 Live trading, exchange credentials, leverage and withdrawals remain outside this project scope. Any future change to that boundary requires a separate explicit request and review.

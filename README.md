@@ -25,6 +25,12 @@ For a fresh checkout, run `git clone https://github.com/Macilvoy/trading-termina
 
 Only one process can use port 8765 at a time. Opening another tab connects to the same selection, portfolio and strategy. If the build cannot find Cargo, reopen PowerShell and check `cargo --version`. A blank or disconnected market is never filled in with fake prices.
 
+## Paper limit orders
+
+Choose **Limit** in the paper-order panel and enter your maximum buy or minimum sell price in USDT. Quantity and price must satisfy the instrument lot and tick sizes. Max/percent size uses the limit price and unreserved funds rather than visible market depth. The order reserves virtual USDT (including the assumed fee) or virtual assets, and survives restart. The **Open orders** tab shows remaining quantity and cancellation. Total balances include reservations; Available excludes them.
+
+Only the selected market/source receives matching data. Other markets remain paused and reserved until selected again or cancelled (select the matching source to see its paper ledger). On fresh opposite-side visible depth, a marketable order fills at the displayed price or better, up to the visible permitted quantity; a remainder stays open. At most one simulated execution uses each observed book snapshot, and no fill is inferred from a candle touch or queue position. Switching chart views or historical replay does not stop resting order matching. Cancel open orders before starting automated strategies. This is a local approximation, not an exchange matching engine.
+
 ## First paper trade
 
 1. **Markets** opens BTC/USDT on five-minute candles. Wait for a fresh book. Binance public uses real data. Choose **Synthetic demo** explicitly to practice offline with an independent account.

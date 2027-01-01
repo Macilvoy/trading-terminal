@@ -102,15 +102,22 @@
         <div><span>Realized P&L</span><strong id="realized">—</strong></div>
         <div><span>Simulated fees</span><strong id="fees">—</strong></div>
       </div>
-      <div class="portfolio-tabs"><button class="tab active" data-tab="positions">Positions <span id="positionCount">0</span></button><button class="tab" data-tab="fills">Fill history <span id="fillCount">0</span></button></div>
-      <div id="positions" class="table-wrap"></div><div id="fills" class="table-wrap" hidden></div>
+      <div class="portfolio-tabs"><button class="tab active" data-tab="positions">Positions <span id="positionCount">0</span></button><button class="tab" data-tab="orders">Open orders <span id="orderCount">0</span></button><button class="tab" data-tab="fills">Fill history <span id="fillCount">0</span></button></div>
+      <div id="positions" class="table-wrap"></div><div id="orders" hidden>
+        <div id="openOrders" class="table-wrap"></div>
+        <p class="orders-note">Only the selected live market is matched. Other markets are paused; balances stay reserved. Working orders can fill while viewing historical replay.</p>
+        <div id="openOrderStatus" class="form-status orders-note" role="status"></div>
+      </div><div id="fills" class="table-wrap" hidden></div>
       
     </section>
     <section class="order-panel panel" id="orderPanel">
-      <div class="panel-title"><h2>Paper order</h2><span class="tiny">MARKET</span></div>
+      <div class="panel-title"><h2>Paper order</h2><select id="orderType" aria-label="Order type"><option value="market">Market</option><option value="limit">Limit</option></select></div>
       <div class="side-selector"><button id="buySide" class="side-buy active" aria-pressed="true">Buy</button><button id="sellSide" class="side-sell" aria-pressed="false">Sell</button></div>
       <form id="orderForm">
         <div class="mini-metric"><span id="availableLabel">Available USDT</span><b id="availableAmount">—</b></div>
+        <div id="limitPriceRow" class="limit-price-row" hidden>
+          <label for="limitPrice">Limit price (USDT)</label><input id="limitPrice" type="number" inputmode="decimal" min="0.00000001" step="any" placeholder="Price">
+        </div>
         <label for="quantity" class="quantity-label">Quantity <span>Step <b id="quantityStep">—</b></span></label>
         <div class="quantity-group"><input id="quantity" type="number" inputmode="decimal" step="0.00000001" min="0.00000001" max="1000000" placeholder="0.00" required><b id="orderAsset">BTC</b></div>
         <div class="sizing">
