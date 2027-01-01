@@ -51,15 +51,22 @@
 - On-demand 10k/25k/50k historical downloads with progress, cancellation, rate-limit cooldown and generation fencing.
 - Read-only archive pages with gap markers and latest/older/newer navigation; research lookback controls on the newest continuous segment.
 
+## Chart workspace customization
+
+- Configurable SMA, EMA, Bollinger, RSI and MACD periods, Bollinger deviation and a Wilder ATR lower-pane study.
+- Persistent current chart view and up to six named layouts, including mode, indicators, zoom and expanded state; no changes to engine selection or trading rules.
+- Source/pair/timeframe-scoped price levels, trendline segments and Fibonacci retracements with UTC time/price anchors, undo and clear.
+- Persistent source-separated watchlists (24 pins each), pin via selected market or Screener; no additional depth connections.
+
 ## Next — data fidelity and reliability
 
 - Validate sustained live feed load, backfill while connected, and target-PC latency.
-- Add a configurable watchlist, paper balance settings and ledger backup/recovery.
+- Add paper balance settings and ledger backup/recovery.
 - Measure release builds with realistic traffic. Separate feed parse, lock wait, strategy processing, persistence and screen-update timing.
 
 ## Later — analysis and simulation
 
-- Configurable indicator periods, saved chart layouts, annotations, price alerts and multiple panes.
+- Price alerts, additional annotation tools and multiple simultaneous study/chart panes.
 - Reproducible research datasets and walk-forward experiments.
 - More realistic passive liquidity/queue assumptions, conditional buy entries and linked orders.
 - Optional local research assistance outside the trading loop.

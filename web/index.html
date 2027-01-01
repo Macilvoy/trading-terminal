@@ -37,6 +37,7 @@
     <div class="feed-health"><span class="health-status" id="status"><span class="dot"></span> Connecting</span><small id="timing">Market update —</small></div>
   </section>
   <div class="notice" id="notice" role="status" hidden></div>
+  <div class="notice" id="workspaceWarning" role="status" hidden></div>
   <section id="marketPage" class="working-grid">
     <section class="chart-panel panel" id="chartPanel">
       <div class="chart-tools">
@@ -52,6 +53,8 @@
               <button id="volumeToggle" class="tool active" aria-pressed="true">Volume</button>
               <button id="rsiToggle" class="tool" aria-pressed="false">RSI 14</button>
               <button id="macdToggle" class="tool" aria-pressed="false">MACD</button>
+              <button id="atrToggle" class="tool" aria-pressed="false">ATR 14</button>
+              <button id="openChartSettings" class="tool settings-action" type="button">Settings &amp; layouts</button>
             </div>
           </details>
           <button id="replayToggle" class="tool">Replay</button>
@@ -75,12 +78,14 @@
       <div class="chart-footer">
         <span id="legend">SMA 20</span>
         <div class="drawing">
-          <button id="levelToggle" class="tool" aria-pressed="false" title="Click on the chart to place a horizontal price level">Draw level</button>
-          <button id="clearLevels" class="tool" hidden>Clear levels</button>
+          <label class="drawing-select"><span>Draw</span><select id="drawTool" aria-label="Drawing tool"><option value="pan">Pan</option><option value="level">Price level</option><option value="trend">Trendline</option><option value="fib">Fibonacci</option></select></label>
+          <button id="undoDrawing" class="tool" type="button" hidden>Undo</button>
+          <button id="clearLevels" class="tool" type="button" hidden>Clear</button>
           <button id="resetView" class="tool" title="Reset zoom and pan">Reset view</button>
         </div>
       </div>
       <div class="chart-caption"><span id="chartLabel">BTC / USDT · 5m</span><span>Scroll to zoom · Drag to pan · UTC</span></div>
+      <div class="drawing-hint" id="drawingHint" role="status" hidden></div>
     </section>
     <aside class="book-panel panel" id="bookPanel">
       <div class="panel-title">
@@ -100,7 +105,8 @@
       </div>
     </aside>
     <aside class="watch panel">
-      <div class="panel-title"><h2>Watchlist</h2><span id="watchTime" class="tiny" title="24-hour change and snapshot time in UTC">USDT</span></div>
+      <div class="panel-title watch-heading"><h2>Watchlist</h2><div class="watch-actions"><span id="watchTime" class="tiny" title="24-hour change and snapshot time in UTC">USDT</span><button id="watchPin" class="tool" type="button" aria-pressed="true" title="Pin or unpin the selected market">Unpin</button></div></div>
+      <p id="watchStatus" class="caption watch-status" role="status" hidden></p>
       <div id="watchlist" class="watchlist" aria-label="Market selection"></div>
     </aside>
     <section class="portfolio panel">
@@ -242,5 +248,30 @@
   <span title="Time spent processing the last local frame. Excludes network transit.">Local frame <b id="frameTime">—</b></span>
   <span>Trading Terminal v0.2</span>
 </footer>
+<dialog id="chartSettings" class="chart-settings" aria-labelledby="chartSettingsTitle">
+  <div class="dialog-header"><h2 id="chartSettingsTitle">Chart settings</h2><button id="closeChartSettings" class="tool" type="button" aria-label="Close chart settings">Close</button></div>
+  <form id="indicatorForm" class="indicator-form">
+    <div class="indicator-grid">
+      <label>SMA period<input type="number" id="smaPeriod" min="2" max="200" step="1" required></label>
+      <label>EMA period<input type="number" id="emaPeriod" min="2" max="200" step="1" required></label>
+      <label>Bollinger period<input type="number" id="bollPeriod" min="2" max="200" step="1" required></label>
+      <label>Bollinger deviation<input type="number" id="bollDeviation" min="0.5" max="5" step="0.1" required></label>
+      <label>RSI period<input type="number" id="rsiPeriod" min="2" max="200" step="1" required></label>
+      <label>ATR period<input type="number" id="atrPeriod" min="2" max="200" step="1" required></label>
+      <label>MACD fast<input type="number" id="macdFast" min="2" max="200" step="1" required></label>
+      <label>MACD slow<input type="number" id="macdSlow" min="2" max="200" step="1" required></label>
+      <label>MACD signal<input type="number" id="macdSignal" min="2" max="200" step="1" required></label>
+    </div>
+    <p class="caption">Chart indicators are visual only. Research and strategy parameters remain independent.</p>
+    <div class="dialog-actions"><button id="resetStudies" type="button" class="tool">Reset chart defaults</button><button id="applyStudies" type="submit" class="primary">Apply settings</button></div>
+    <p id="indicatorStatus" class="form-status" role="status"></p>
+  </form>
+  <section class="layout-config">
+    <h2>Saved chart layouts</h2>
+    <div class="layout-row"><label for="layoutName">Name</label><input id="layoutName" type="text" maxlength="28" placeholder="e.g. Trend analysis"><button id="saveLayout" type="button" class="tool">Save</button></div>
+    <div class="layout-row"><label for="layoutSelect">Layout</label><select id="layoutSelect" aria-label="Saved chart layout"></select><button id="loadLayout" type="button" class="tool">Load</button><button id="deleteLayout" type="button" class="tool danger">Delete</button></div>
+    <p id="layoutStatus" class="caption" role="status">Up to six layouts. Includes chart type, indicators, zoom and expanded view.</p>
+  </section>
+</dialog>
 </body>
 </html>

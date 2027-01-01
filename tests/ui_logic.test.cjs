@@ -6,6 +6,9 @@ const ids=new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]));
 class Element {
   constructor(){this.textContent='';this.innerHTML='';this.value='';this.dataset={};this.style={};this.className='';this.hidden=false;this.disabled=false;this.clientWidth=600;this.listeners={};this.parentElement=this;this.width=0;this.height=0;this._classes=new Set();this.classList={toggle:(c,b)=>{if(b===undefined)b=!this._classes.has(c);b?this._classes.add(c):this._classes.delete(c);return b;}};}
   addEventListener(name,fn){this.listeners[name]=fn;}
+  showModal(){this.open=true;}
+  close(){this.open=false;}
+  setPointerCapture(){}
   setAttribute(k,v){this[k]=v;}
   getBoundingClientRect(){return{width:700,height:350};}
   getContext(){return new Proxy({},{get:(o,k)=>o[k]??(()=>{}),set:(o,k,v)=>(o[k]=v,true)});}
@@ -14,15 +17,15 @@ function fixture(){
  const candles=Array.from({length:300},(_,i)=>({time:1700000000000+i*300000,open:100+i/10,close:100.1+i/10,high:101+i/10,low:99+i/10,volume:4+i%8,closed:i<299}));
  return {market:{generation:1,selection:{source:'binance',symbol:'BTCUSDT',interval:'5m'},candles,book:{bids:[{price:'129',quantity:'5'}],asks:[{price:'131',quantity:'5'}]},trades:[{time:1700000000000,price:'130',quantity:'0.5',sell:false}],status:'ready',detail:'Mock public spot',local_us:23,last_update_ms:1700000000000},fresh:true,book_age_ms:12,account:{equity:'10000',cash:'10000',realized:'0',fees:'0',positions:{},fills:[]},fee_bps:10,max_order_notional:2500};
 }
-function setup({seed=true}={}){
+function setup({seed=true,storage=new Map(),storageFailure=false}={}){
  const elements=Object.fromEntries([...ids].map(i=>[i,new Element()]));
  const queues=[];const calls=[];
  const document={getElementById:id=>{assert.ok(elements[id],'missing HTML id '+id);return elements[id];},querySelectorAll:()=>[]};
- const context=vm.createContext({document,window:{devicePixelRatio:1},ResizeObserver:class{observe(){}},requestAnimationFrame:fn=>fn(),setTimeout:()=>{},fetch:(url,options)=>{calls.push({url,options}); if(!queues.length)return new Promise(()=>{}); const r=queues.shift();return Promise.resolve({ok:r.ok??true,text:async()=>JSON.stringify(r.body)});},console});
+ const context=vm.createContext({document,window:{devicePixelRatio:1,localStorage:{getItem:k=>{if(storageFailure)throw Error('blocked');return storage.get(k)??null;},setItem:(k,v)=>{if(storageFailure)throw Error('blocked');storage.set(k,v);}}},ResizeObserver:class{observe(){}},requestAnimationFrame:fn=>fn(),setTimeout:()=>{},fetch:(url,options)=>{calls.push({url,options}); if(!queues.length)return new Promise(()=>{}); const r=queues.shift();return Promise.resolve({ok:r.ok??true,text:async()=>JSON.stringify(r.body)});},console});
  vm.runInContext(script,context);
  function run(js){return vm.runInContext(js,context);}
  context.data=fixture();if(seed)run('state=data;selected=data.market.selection;online=true;render();');
- return{elements,context,run,queues,calls};
+ return{elements,context,run,queues,calls,storage};
 }
 test('all literal element identifiers exist in the document',()=>{
  for(const m of script.matchAll(/\$\('([^']+)'\)/g))assert.ok(ids.has(m[1]),m[1]);
@@ -334,4 +337,90 @@ test('archive pages are read only and late responses cannot replace the live cha
  assert.equal(e.submitOrder.disabled,false);assert.equal(e.archiveTools.hidden,true);
  queues.push({body:page});const pending=run('loadArchive()');run('exitArchive()');await pending;
  assert.equal(run('archivePage'),null);
+});
+
+test('configurable SMA, EMA, Bollinger, MACD, RSI and Wilder ATR have deterministic warmup and values',()=>{
+ const {run}=setup();
+ const numbers=JSON.parse(run("JSON.stringify((()=>{const c=[1,2,3,4,5].map(close=>({close}));return {sma:sma(c,3),ema:ema(c,2),bb:bollinger(c,2,2),macd:macd(c,2,3,2),rsi:rsi(c,2),atr:atr([{high:10,low:8,close:9},{high:15,low:14,close:14},{high:14,low:12,close:12},{high:13,low:10,close:11}],2)}})())"));
+ assert.deepEqual(numbers.sma,[null,null,2,3,4]);
+ assert.deepEqual(numbers.ema.map(n=>n==null?null:Math.round(n*10)/10),[null,1.5,2.5,3.5,4.5]);
+ assert.deepEqual(numbers.bb.upper,[null,2.5,3.5,4.5,5.5]);
+ assert.deepEqual(numbers.bb.lower,[null,.5,1.5,2.5,3.5]);
+ assert.deepEqual(numbers.macd.main.map(n=>n==null?null:Math.round(n*10)/10),[null,null,.5,.5,.5]);
+ assert.deepEqual(numbers.macd.signal.map(n=>n==null?null:Math.round(n*10)/10),[null,null,null,.5,.5]);
+ assert.deepEqual(numbers.rsi,[null,null,100,100,100]);
+ assert.deepEqual(numbers.atr,[null,4,3,3]);
+});
+
+test('indicator settings validate, save layouts and restore after reload without changing strategy or source',()=>{
+ const {elements:e,run,storage}=setup();
+ e.openChartSettings.listeners.click();assert.equal(e.chartSettings.open,true);
+ e.smaPeriod.value='33';e.atrPeriod.value='21';e.macdFast.value='30';
+ e.indicatorForm.listeners.submit({preventDefault(){}});
+ assert.match(e.indicatorStatus.textContent,/less than slow/);assert.equal(run('periods.smaPeriod'),20);
+ e.macdFast.value='8';e.indicatorForm.listeners.submit({preventDefault(){}});
+ assert.equal(run('periods.smaPeriod'),33);assert.equal(e.smaToggle.textContent,'SMA 33');
+ assert.equal(e.atrToggle.textContent,'ATR 21');
+ e.atrToggle.listeners.click();e.chartType.listeners.click();run('visibleCount=175');
+ e.layoutName.value='Trend view';e.saveLayout.listeners.click();
+ assert.equal(run('workspace.layouts.length'),1);assert.match(e.layoutSelect.innerHTML,/Trend view/);
+ e.resetStudies.listeners.click();assert.equal(run('periods.smaPeriod'),20);assert.equal(run('chartMode'),'candles');
+ e.loadLayout.listeners.click();assert.equal(run('periods.smaPeriod'),33);assert.equal(run('visibleCount'),175);assert.equal(run('oscMode'),'atr');
+ const next=setup({storage});
+ assert.equal(next.elements.chartType.textContent,'Line');assert.equal(next.elements.smaToggle.textContent,'SMA 33');
+ assert.equal(next.elements.atrToggle['aria-pressed'],'true');
+ assert.equal(next.run('selected.source'),'binance');assert.equal(next.calls.filter(c=>c.url==='/api/select').length,0);
+ assert.equal(next.run('workspace.layouts.length'),1);
+});
+
+test('local storage corruption, bounds and write errors are isolated from the trading engine',()=>{
+ const storage=new Map([['trading-terminal.workspace.v1','{bad json']]);
+ const {elements:e,run}=setup({storage});assert.match(e.workspaceWarning.textContent,/invalid/);assert.equal(e.submitOrder.disabled,false);
+ run("workspace=normalizeWorkspace({version:1,current:{mode:'unknown',zoom:999999,periods:{smaPeriod:0,macdFast:100,macdSlow:2}},watch:{binance:['BTCUSDT','BTCUSDT','<bad>',...Array.from({length:40},(_,i)=>'T'+i+'USDT')],demo:['ETHUSDT','DOGEUSDT']},layouts:Array.from({length:12},(_,i)=>({name:'Layout '+i})),drawings:{'binance:BTCUSDT:5m':Array.from({length:40},(_,i)=>({kind:'level',price:i+1})),'demo:DOGEUSDT:5m':[{kind:'level',price:1}]}})");
+ assert.equal(run('workspace.current.mode'),'candles');assert.equal(run('workspace.current.zoom'),110);assert.equal(run('workspace.current.periods.macdFast'),12);
+ assert.equal(run('workspace.watch.binance.length'),24);assert.equal(run('workspace.watch.demo.length'),1);
+ assert.equal(run('workspace.layouts.length'),6);assert.equal(run("workspace.drawings['binance:BTCUSDT:5m'].length"),24);
+ assert.equal(run("Object.keys(workspace.drawings).length"),1);
+ const blocked=setup({storageFailure:true});blocked.elements.chartType.listeners.click();
+ assert.equal(blocked.elements.chartType.textContent,'Line');assert.match(blocked.elements.workspaceWarning.textContent,/Could not save/);
+ assert.equal(blocked.elements.submitOrder.disabled,false);
+});
+
+test('watchlist pinning is source-separated and persistent; selecting an unpinned market is temporary',()=>{
+ const {elements:e,run,storage,calls}=setup();
+ e.watchPin.listeners.click();assert.equal(e.watchPin.textContent,'Pin');assert.match(e.watchlist.innerHTML,/Selected · not pinned/);
+ run("selected={...selected,symbol:'DOGEUSDT'};renderControls()");
+ assert.match(e.watchlist.innerHTML,/DOGEUSDT/);assert.equal(e.watchPin.textContent,'Pin');
+ e.watchPin.listeners.click();assert.equal(e.watchPin.textContent,'Unpin');
+ run("selected={source:'demo',symbol:'BTCUSDT',interval:'5m'};renderControls()");
+ assert.doesNotMatch(e.watchlist.innerHTML,/DOGEUSDT/);assert.equal(e.watchPin.textContent,'Unpin');
+ assert.equal(calls.filter(c=>c.url==='/api/select').length,0);
+ const next=setup({storage});
+ assert.match(next.elements.watchlist.innerHTML,/DOGEUSDT/);
+ assert.equal(next.elements.watchPin.textContent,'Pin');
+});
+
+test('drawings store timestamp/price anchors, are scoped by source pair interval, and stay hidden during replay',()=>{
+ const {elements:e,run,storage}=setup();
+ e.drawTool.value='trend';e.drawTool.listeners.change();
+ assert.equal(run("addAtChartPoint({x:axis.left+axis.step*2.5,y:(axis.top+axis.bottom)/2})"),true);
+ assert.equal(run('savedDrawings().length'),0);
+ assert.equal(run("addAtChartPoint({x:axis.left+axis.step*2.5,y:axis.top+20})"),false);
+ assert.match(run('drawingMessage'),/different candle/);
+ assert.equal(run("addAtChartPoint({x:axis.left+axis.step*5.5,y:axis.top+30})"),true);
+ assert.equal(run('savedDrawings()[0].kind'),'trend');assert.ok(run('savedDrawings()[0].b.time>savedDrawings()[0].a.time'));
+ e.drawTool.value='fib';e.drawTool.listeners.change();
+ assert.equal(run("addAtChartPoint({x:axis.left+axis.step*3.5,y:axis.top+20})"),true);
+ assert.equal(run("addAtChartPoint({x:axis.left+axis.step*7.5,y:axis.top+40})"),true);
+ e.drawTool.value='level';e.drawTool.listeners.change();assert.equal(run("addAtChartPoint({x:axis.left+axis.step*5.5,y:axis.top+20})"),true);
+ assert.equal(run('savedDrawings().length'),3);
+ run("selected={...selected,interval:'15m'};draw();");assert.equal(run('savedDrawings().length'),0);
+ run("selected={source:'demo',symbol:'BTCUSDT',interval:'5m'};draw();");assert.equal(run('savedDrawings().length'),0);
+ run("selected={source:'binance',symbol:'BTCUSDT',interval:'5m'};draw();");assert.equal(run('savedDrawings().length'),3);
+ e.replayToggle.listeners.click();assert.equal(e.drawTool.disabled,true);assert.equal(e.undoDrawing.hidden,true);
+ assert.equal(run("addAtChartPoint({x:axis.left+axis.step,y:axis.top+20})"),false);
+ assert.equal(run('savedDrawings().length'),3);e.replayToggle.listeners.click();
+ const next=setup({storage});assert.equal(next.run('savedDrawings().length'),3);
+ next.elements.undoDrawing.listeners.click();assert.equal(next.run('savedDrawings().length'),2);
+ next.elements.clearLevels.listeners.click();assert.equal(next.run('savedDrawings().length'),0);
 });
