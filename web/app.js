@@ -109,7 +109,7 @@ async function changeSelection(change){
     set('price','—');set('rangeHigh','—');set('rangeLow','—');set('spread','—');set('midPrice','—');set('bookSpread','Spread —');
     set('chartReadout','Waiting for selected market');$('asks').innerHTML='';$('bids').innerHTML='';$('marketTrades').innerHTML='';
     set('equity','—');set('cash','—');set('realized','—');set('fees','—');$('positions').innerHTML='';$('fills').innerHTML='';$('openOrders').innerHTML='';set('openOrderStatus','');set('orderCount','0');
-    set('positionCount','0');set('fillCount','0');status('orderStatus','Awaiting fresh market data');status('researchStatus','Awaiting closed candles');
+    set('positionCount','0');set('fillCount','0');set('markCoverage','USDT · awaiting account');status('orderStatus','Awaiting fresh market data');status('researchStatus','Awaiting closed candles');
   }catch(e){notice(e.message);$('source').value=selected.source;}
   finally{busySelection=false;actionAvailability();}
 }
@@ -152,20 +152,31 @@ function renderBook(m){
 }
 function table(headers,rows){return rows.length?'<table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table>':'<div class="empty">Nothing to display yet.</div>';}
 function renderPortfolio(a){
-  set('equity',fmt(a.equity));set('cash',fmt(a.cash));signed('realized',a.realized);set('fees',fmt(a.fees));
+  set('equity',fmt(a.equity));set('cash',fmt(a.available_cash??a.cash));signed('realized',a.realized);set('fees',fmt(a.fees));
   const positions=Object.entries(a.positions);set('positionCount',positions.length);set('fillCount',a.fills.length);
-  $('positions').innerHTML=table(['Asset','Quantity','Avg cost','Last mark','Unrealized'],positions.map(([s,p])=>{
-    const q=Number(p.quantity),c=Number(p.cost),mark=Number(p.mark),pnl=q*mark-c;const stale=Date.now()-p.mark_time>10000;
-    return [esc(s),raw(q,8),priceFmt(c/q),priceFmt(mark)+(stale?' · last':''),
+  const tracking=state.tracking||{};
+  function feedStatus(symbol){
+    if(!online)return 'stale';
+    if(tracking[symbol])return tracking[symbol].status;
+    return symbol===selected.symbol&&state.fresh?'live':'stale';
+  }
+  const live=positions.filter(([s])=>feedStatus(s)==='live').length;
+  set('markCoverage',positions.length?live+'/'+positions.length+' positions live'+(live<positions.length?' · last marks for others':''):'USDT · no open positions');
+  $('positions').innerHTML=table(['Asset','Quantity','Avg cost','Mark','Unrealized'],positions.map(([s,p])=>{
+    const q=Number(p.quantity),c=Number(p.cost),mark=Number(p.mark),pnl=q*mark-c;const track=feedStatus(s),stale=track!=='live';
+    return [esc(s),raw(q,8),priceFmt(c/q),priceFmt(mark)+(stale?' · last':' · live'),
       '<span class="'+(pnl>=0?'positive':'negative')+'">'+(pnl>0?'+':'')+fmt(pnl)+'</span>'];
   }));
   const orders=a.open_orders||[];
   set('orderCount',orders.length);
   const markup=table(['Market','Side','Limit price','Filled / total','Status',''],orders.map(o=>{
-    const active=o.symbol===selected.symbol&&state.fresh&&online&&!!state.market.instrument?.limit&&!state.paper_error;
+    const track=tracking[o.symbol], health=feedStatus(o.symbol);
+    const active=health==='live'&&(track?track.limit_ready:o.symbol===selected.symbol&&!!state.market.instrument?.limit)&&!state.paper_error;
+    const label=active?(track?.background?'Working · background':'Working'):
+      health==='queued'?'Queued':health==='stale'&&track?'Stale':track?.status==='connecting'||track?.status==='syncing'||track?.status==='reconnecting'?'Syncing':'Paused';
     const filled=Number(o.quantity)-Number(o.remaining);
     return [esc(o.symbol),esc(o.side.toUpperCase()),raw(o.price,8),raw(filled,8)+' / '+raw(o.quantity,8),
-      '<span class="'+(active?'positive':'')+'">'+(active?'Working':'Paused')+'</span>',
+      '<span class="'+(active?'positive':'')+'">'+esc(label)+'</span>',
       '<button class="tool danger cancel-order" type="button" data-cancel-id="'+esc(o.id)+'">Cancel</button>'];
   }));
   if($('openOrders').innerHTML!==markup)$('openOrders').innerHTML=markup;

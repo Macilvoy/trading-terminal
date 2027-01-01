@@ -209,3 +209,15 @@ test('limit sizes by entered price, displays reservations, submits and cancels',
  assert.equal(calls.at(-1).url,'/api/paper/cancel');
  assert.equal(JSON.parse(calls.at(-1).options.body).id,41);
 });
+
+test('background feed status shows live held marks, working resting orders and queued reserves',()=>{
+ const {elements:e,run}=setup();
+ run(`state.account.available_cash='8000';state.account.positions={ETHUSDT:{quantity:'1',cost:'100',mark:'101',mark_time:Date.now()},SOLUSDT:{quantity:'1',cost:'20',mark:'19',mark_time:Date.now()}};
+ state.account.open_orders=[{id:7,symbol:'ETHUSDT',side:'buy',quantity:'2',remaining:'1',price:'99'},{id:8,symbol:'SOLUSDT',side:'buy',quantity:'1',remaining:'1',price:'18'}];
+ state.tracking={BTCUSDT:{status:'live',background:false,limit_ready:true},ETHUSDT:{status:'live',background:true,limit_ready:true},SOLUSDT:{status:'queued',background:true,limit_ready:false}};render();`);
+ assert.equal(e.cash.textContent,'8,000.00');assert.match(e.markCoverage.textContent,/1\/2 positions live/);
+ assert.match(e.positions.innerHTML,/101.00 · live/);assert.match(e.positions.innerHTML,/19.00 · last/);
+ assert.match(e.openOrders.innerHTML,/Working · background/);assert.match(e.openOrders.innerHTML,/Queued/);
+ run("state.tracking.ETHUSDT.status='stale';state.tracking.ETHUSDT.limit_ready=false;render()");
+ assert.match(e.openOrders.innerHTML,/Stale/);assert.match(e.markCoverage.textContent,/0\/2 positions live/);
+});

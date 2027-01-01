@@ -65,17 +65,38 @@ pub struct Account {
     #[serde(default="next_order_id")]
     next_order_id:u64,
     #[serde(skip)]
-    last_book:Option<(u64,u64)>, // (selection generation, snapshot id)
+    last_book:BTreeMap<String,(u64,u64)>, // per symbol: (feed epoch, snapshot id)
 }
 impl Default for Account {
     fn default() -> Self {
         Self { cash:Decimal::from(INITIAL_CASH), realized:Decimal::ZERO, fees:Decimal::ZERO,
-            positions:BTreeMap::new(), fills:vec![], next_id:1, open_orders:vec![], next_order_id:1, last_book:None }
+            positions:BTreeMap::new(), fills:vec![], next_id:1, open_orders:vec![], next_order_id:1, last_book:BTreeMap::new() }
     }
 }
 impl Account {
-    pub fn mark(&mut self,symbol:&str,price:Decimal) {
-        if let Some(p)=self.positions.get_mut(symbol) { p.mark=price; p.mark_time=now_ms(); }
+    pub fn mark_at(&mut self,symbol:&str,price:Decimal,time:u64) {
+        if let Some(p)=self.positions.get_mut(symbol) {
+            if time>=p.mark_time {p.mark=price;p.mark_time=time;}
+        }
+    }
+    pub fn merge_marks(&mut self,prior:&Account) {
+        for (symbol,p) in &prior.positions {self.mark_at(symbol,p.mark,p.mark_time);}
+    }
+    // Orders first (in placement order), then held assets. Only valid source
+    // symbols are admitted by the supervisor; deduplication preserves priority.
+    pub fn tracked_symbols(&self)->Vec<String>{
+        let mut seen=std::collections::BTreeSet::new();
+        self.open_orders.iter().map(|o|&o.symbol).chain(self.positions.keys())
+            .filter(|s|seen.insert((**s).clone())).cloned().collect()
+    }
+    pub fn book_used(&self,symbol:&str,key:(u64,u64))->bool{
+        self.last_book.get(symbol).is_some_and(|old|old.0==key.0 && old.1>=key.1)
+    }
+    fn check_book_capacity(&self,symbol:&str)->Result<(),String>{
+        if self.last_book.len()>=4096 && !self.last_book.contains_key(symbol) {
+            return Err("Session execution tracking limit reached; restart the paper terminal".into());
+        }
+        Ok(())
     }
     pub fn session_value(&self, symbol: &str) -> Decimal {
         self.realized + self.positions.get(symbol)
@@ -104,6 +125,13 @@ impl Account {
     }
     pub fn has_open_orders(&self)->bool {!self.open_orders.is_empty()}
     pub fn has_orders_for(&self,symbol:&str)->bool {self.open_orders.iter().any(|o|o.symbol==symbol)}
+    pub fn can_match_limit(&self,symbol:&str,book:&Book,rules:&LimitRules)->bool{
+        self.open_orders.iter().any(|o|o.symbol==symbol&&rules.validate_price(o.price).is_ok()&&
+            match o.side {
+                Side::Buy=>book.asks.first().is_some_and(|l|l.price<=o.price),
+                Side::Sell=>book.bids.first().is_some_and(|l|l.price>=o.price)
+            })
+    }
     pub fn max_limit_quantity(&self,symbol:&str,side:Side,price:Decimal,rules:&LimitRules,percent:u32)->Decimal {
         if rules.validate_price(price).is_err() || !(1..=100).contains(&percent){return Decimal::ZERO;}
         let cap=rules.max_notional.unwrap_or(Decimal::from(MAX_ORDER_NOTIONAL)).min(Decimal::from(MAX_ORDER_NOTIONAL));
@@ -141,7 +169,7 @@ impl Account {
     // One execution per observed book key across manual, strategy and resting orders.
     // Crossing displayed opposite depth only; no queue-position or passive-touch model.
     pub fn match_limit(&mut self,symbol:&str,book:&Book,key:(u64,u64),rules:&LimitRules)->Result<Option<Fill>,String>{
-        if !book.valid() || self.last_book==Some(key){return Ok(None);}
+        if !book.valid() || self.book_used(symbol,key){return Ok(None);}
         let mark=book.mid().ok_or("Invalid order book")?;
         // FIFO among eligible local orders. Skip nonmarketable orders; never consume
         // the same displayed snapshot again after a successful simulated fill.
@@ -207,7 +235,7 @@ impl Account {
         }
         rules.validate_quantity(quantity)?;
         if !book.valid() { return Err("Order book is unavailable".into()); }
-        if self.last_book == Some(book_key) { return Err("Wait for the next order book snapshot".into()); }
+        if self.book_used(symbol,book_key) { return Err("Wait for the next order book snapshot".into()); }
         let levels=match side { Side::Buy=>&book.asks, Side::Sell=>&book.bids };
         let notional=walk_book(quantity,levels)?;
         rules.validate_notional(notional)?;
@@ -221,6 +249,7 @@ impl Account {
         self.apply_fill(symbol,side,quantity,notional,fee,mark,book_key,None)
     }
     fn apply_fill(&mut self,symbol:&str,side:Side,quantity:Decimal,notional:Decimal,fee:Decimal,mark:Decimal,book_key:(u64,u64),order_id:Option<u64>)->Result<Fill,String>{
+        self.check_book_capacity(symbol)?;
         let mut realized=Decimal::ZERO;
         match side {
             Side::Buy => {
@@ -246,7 +275,7 @@ impl Account {
         let fill=Fill { id:self.next_id, time:now_ms(), symbol:symbol.to_owned(), side, quantity,
             price:(notional/quantity).round_dp(8), notional, fee, realized,order_id };
         self.next_id+=1;
-        self.last_book=Some(book_key);
+        self.last_book.insert(symbol.into(),book_key);
         self.fills.insert(0,fill.clone());
         self.fills.truncate(200);
         Ok(fill)
@@ -269,6 +298,34 @@ mod tests {
     fn d(n:i64)->Decimal { Decimal::from(n) }
     fn book()->Book {
         Book { bids:vec![Level{price:d(99),quantity:d(20)}], asks:vec![Level{price:d(101),quantity:d(2)},Level{price:d(102),quantity:d(20)}] }
+    }
+    #[test] fn book_consumption_is_per_symbol_and_monotonic_across_handoffs(){
+        let mut a=Account::default();let rules=InstrumentRules::demo();let limit=rules.limit.as_ref().unwrap();
+        let b=book();
+        a.place_limit("BTCUSDT",Side::Buy,d(3),d(101),limit).unwrap();
+        a.place_limit("ETHUSDT",Side::Buy,d(3),d(101),limit).unwrap();
+        assert!(a.match_limit("BTCUSDT",&b,(0,10),limit).unwrap().is_some());
+        assert!(a.match_limit("ETHUSDT",&b,(0,10),limit).unwrap().is_some());
+        // Interleaved symbols do not release the previous symbol's snapshot.
+        assert!(a.match_limit("BTCUSDT",&b,(0,10),limit).unwrap().is_none());
+        assert!(a.match_limit("BTCUSDT",&b,(0,9),limit).unwrap().is_none());
+        assert!(a.execute("BTCUSDT",Side::Buy,d(1),&b,(0,10),&rules).is_err());
+        assert!(a.match_limit("BTCUSDT",&b,(0,11),limit).unwrap().is_some());
+        assert!(a.match_limit("ETHUSDT",&b,(0,11),limit).unwrap().is_some());
+        assert!(!a.has_open_orders());
+    }
+    #[test] fn merging_marks_does_not_roll_back_newer_asset_values(){
+        let rules=InstrumentRules::demo();let b=book();
+        let mut a=Account::default();
+        a.execute("BTCUSDT",Side::Buy,d(1),&b,(1,1),&rules).unwrap();
+        a.execute("ETHUSDT",Side::Buy,d(1),&b,(1,1),&rules).unwrap();
+        let mut candidate=a.clone();
+        let t=now_ms()+10;
+        a.mark_at("BTCUSDT",d(110),t);a.mark_at("ETHUSDT",d(200),t);
+        candidate.mark_at("ETHUSDT",d(210),t+1);
+        candidate.merge_marks(&a);
+        assert_eq!(candidate.position("BTCUSDT").unwrap().mark,d(110));
+        assert_eq!(candidate.position("ETHUSDT").unwrap().mark,d(210));
     }
     #[test] fn limit_buy_reserves_partially_fills_and_improves_price() {
         let mut a=Account::default();

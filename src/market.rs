@@ -96,13 +96,15 @@ pub struct Market {
     pub last_book: Option<Instant>,
     #[serde(skip)]
     pub last_book_id: Option<u64>,
+    #[serde(skip)]
+    pub last_book_ms: Option<u64>,
 }
 impl Market {
     pub fn new(selection: Selection, generation: u64) -> Self {
         let instrument=(selection.source==Source::Demo).then(InstrumentRules::demo);
         Self { selection, generation, instrument, archive:Arc::new(vec![]), research_bars:0, history_revision: 0, candles: vec![], book: Book::default(), trades: vec![],
             status: "connecting", detail: "Starting market feed".into(), local_us: 0,
-            last_update_ms: None, last_book: None, last_book_id: None }
+            last_update_ms: None, last_book: None, last_book_id: None, last_book_ms:None }
     }
     pub fn research_history(&self)->&[Candle] {
         match self.selection.source {Source::Demo=>&self.candles,Source::Binance=>&self.archive}
@@ -134,13 +136,19 @@ impl Market {
     pub fn fresh(&self) -> bool {
         self.status == "ready" && self.instrument.is_some() && self.last_book.is_some_and(|t| t.elapsed() <= FRESHNESS) && self.book.valid()
     }
-    fn disconnect(&mut self, detail: String) {
+    // Binance update IDs belong to the symbol, not a chart subscription.
+    // Demo IDs restart on a new worker and are scoped to its unique generation.
+    pub fn execution_key(&self)->Option<(u64,u64)> {
+        self.last_book_id.map(|id|(if self.selection.source==Source::Binance{0}else{self.generation},id))
+    }
+    pub(crate) fn disconnect(&mut self, detail: String) {
         self.status = "reconnecting";
         if self.selection.source==Source::Binance {self.instrument=None;}
         self.detail = detail;
         self.book = Book::default();
         self.last_book = None;
         self.last_book_id = None;
+        self.last_book_ms = None;
     }
     // The UI may reuse all bars except the current one while this revision matches.
     // New buckets, REST reloads and corrections to previous bars invalidate the prefix.
@@ -165,15 +173,17 @@ impl Market {
     fn invalidate_book(&mut self) {
         self.book = Book::default();
         self.last_book = None;
+        self.last_book_ms = None;
         self.status = "waiting";
         self.detail = "Invalid depth snapshot; execution paused".into();
     }
-    fn replace_book(&mut self, b: Book, id: u64) {
+    pub(crate) fn replace_book(&mut self, b: Book, id: u64) {
         if self.last_book_id.is_some_and(|old| id <= old) { return; }
         if !b.valid() { self.last_book_id = Some(id); self.invalidate_book(); return; }
         self.book = b;
         self.last_book_id = Some(id);
         self.last_book = Some(Instant::now());
+        self.last_book_ms=Some(now_ms());
         self.status = "ready";
         self.detail = match self.selection.source { Source::Demo => "Synthetic market", Source::Binance => "Binance spot · synchronized depth" }.into();
     }
@@ -184,15 +194,35 @@ impl Market {
     }
 }
 pub type Shared = Arc<Mutex<crate::Engine>>;
-fn update(shared: &Shared, generation: u64, f: impl FnOnce(&mut Market)) {
+pub(crate) fn update(shared: &Shared, generation: u64, f: impl FnOnce(&mut Market)) {
     let mut e = shared.lock().expect("engine lock");
-    if e.market.generation != generation { return; }
-    f(&mut e.market);
-    if e.market.fresh() {
-        let mark = e.market.book.mid().expect("validated book");
-        let source = e.market.selection.source;
-        let symbol = e.market.selection.symbol.clone();
-        e.account_mut(source).mark(&symbol, mark);
+    let selected=e.market.generation==generation;
+    let m=if selected {&mut e.market}else{
+        let Some(m)=e.background.values_mut().find(|m|m.generation==generation) else{return};
+        m
+    };
+    let old=m.last_book_id;
+    f(m);
+    if m.fresh() && m.last_book_id!=old {
+        let mark = m.book.mid().expect("validated book");
+        let source = m.selection.source;
+        let symbol = m.selection.symbol.clone();
+        let observed=m.last_book_ms.expect("fresh depth timestamp");
+        if source==Source::Demo {e.demo_marks.insert(symbol.clone(),mark);}
+        e.account_mut(source).mark_at(&symbol,mark,observed);
+    }
+}
+async fn wait_public_rest(shared:&Shared) {
+    loop {
+        let until=shared.lock().expect("engine lock").rest_retry_until;
+        let Some(delay)=until.and_then(|t|t.checked_duration_since(Instant::now())) else{return};
+        sleep(delay).await;
+    }
+}
+fn public_cooldown(shared:&Shared,delay:Duration){
+    let mut e=shared.lock().expect("engine lock");
+    if let Some(until)=Instant::now().checked_add(delay) {
+        e.rest_retry_until=Some(e.rest_retry_until.map_or(until,|old|old.max(until)));
     }
 }
 pub fn now_ms() -> u64 {
@@ -221,7 +251,7 @@ fn demo_book(price: f64) -> Book {
     Book { bids, asks }
 }
 
-async fn demo(shared: Shared, sel: Selection, generation: u64) {
+async fn demo(shared: Shared, sel: Selection, generation: u64, depth_only:bool) {
     let dt = interval_ms(&sel.interval);
     let base = base_price(&sel.symbol);
     let end = now_ms()/dt*dt;
@@ -236,7 +266,13 @@ async fn demo(shared: Shared, sel: Selection, generation: u64) {
             high:open.max(price)+range, low:open.min(price)-range, volume: 2.0+rng.next()*40.0,
             closed:i+1<MAX_CANDLES });
     }
-    update(&shared, generation, |m| { m.load_history(candles); });
+    // Keep the synthetic midpoint continuous across selected/background handoffs.
+    let seed=shared.lock().expect("engine lock").demo_marks.get(&sel.symbol).copied();
+    if let Some(seed)=seed.and_then(|p|rust_decimal::prelude::ToPrimitive::to_f64(&p)) {
+        let scale=seed/price;price=seed;
+        for c in &mut candles {c.open*=scale;c.high*=scale;c.low*=scale;c.close*=scale;}
+    }
+    if !depth_only {update(&shared, generation, |m| { m.load_history(candles); });}
     let mut id = 0;
     loop {
         let start = Instant::now();
@@ -260,7 +296,7 @@ async fn demo(shared: Shared, sel: Selection, generation: u64) {
                 }
             }
             m.replace_book(book, id);
-            m.push_trade(Trade { time, price:dec(price), quantity:dec(volume), sell:price<old });
+            if !depth_only {m.push_trade(Trade { time, price:dec(price), quantity:dec(volume), sell:price<old });}
             m.last_update_ms = Some(time);
             m.local_us = start.elapsed().as_micros() as u64;
         });
@@ -309,7 +345,8 @@ fn apply_message(m: &mut Market, stream: &str, data: &Value) {
 const MAX_PENDING_DEPTH: usize = 512;
 const MAX_PENDING_CHANGES: usize = 100_000;
 
-async fn depth_snapshot(client: &reqwest::Client, rest: &str, symbol: &str) -> Result<DepthBook, (String, Option<Duration>)> {
+async fn depth_snapshot(shared:&Shared,client: &reqwest::Client, rest: &str, symbol: &str) -> Result<DepthBook, (String, Option<Duration>)> {
+    wait_public_rest(shared).await;
     let limit = SNAPSHOT_LIMIT.to_string();
     let response = client.get(format!("{rest}/api/v3/depth"))
         .query(&[("symbol",symbol),("limit",limit.as_str())])
@@ -317,6 +354,7 @@ async fn depth_snapshot(client: &reqwest::Client, rest: &str, symbol: &str) -> R
     if matches!(response.status().as_u16(),418 | 429) {
         let seconds=response.headers().get(reqwest::header::RETRY_AFTER)
             .and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(120).max(60);
+        public_cooldown(shared,Duration::from_secs(seconds));
         return Err((format!("Depth snapshot rate limited; retrying after {seconds}s"), Some(Duration::from_secs(seconds))));
     }
     let value = response.error_for_status().map_err(|e| (format!("Depth snapshot: {e}"),None))?
@@ -324,21 +362,23 @@ async fn depth_snapshot(client: &reqwest::Client, rest: &str, symbol: &str) -> R
     DepthBook::from_snapshot(&value).map_err(|e| (e,None))
 }
 
-async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str, cache:Option<&HistoryCache>) -> Result<(), String> {
-    let result = binance_session_inner(shared,sel,generation,client,rest,websocket,cache).await;
+async fn binance_session(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str, cache:Option<&HistoryCache>, depth_only:bool) -> Result<(), String> {
+    let result = binance_session_inner(shared,sel,generation,client,rest,websocket,cache,depth_only).await;
     if let Err(ref error) = result {
         update(shared,generation,|m|m.disconnect(error.clone()));
     }
     result
 }
 
-async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str, cache:Option<&HistoryCache>) -> Result<(), String> {
+async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64, client: &reqwest::Client, rest: &str, websocket: &str, cache:Option<&HistoryCache>, depth_only:bool) -> Result<(), String> {
+    wait_public_rest(shared).await;
     let response = client.get(format!("{rest}/api/v3/exchangeInfo"))
         .query(&[("symbol",sel.symbol.as_str())])
         .send().await.map_err(|e|format!("Instrument metadata: {e}"))?;
     if matches!(response.status().as_u16(),418|429) {
         let seconds=response.headers().get(reqwest::header::RETRY_AFTER)
             .and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(120).max(60);
+        public_cooldown(shared,Duration::from_secs(seconds));
         update(shared,generation,|m|m.disconnect(format!("Instrument metadata rate limited; retrying after {seconds}s")));
         sleep(Duration::from_secs(seconds)).await;
         return Err("Exchange rate limit cooldown completed".into());
@@ -347,12 +387,15 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
         .json::<Value>().await.map_err(|e|format!("Instrument metadata response: {e}"))?;
     let instrument=InstrumentRules::from_exchange_info(&value,&sel.symbol)?;
     update(shared,generation,|m|m.instrument=Some(instrument));
+    if !depth_only {
+    wait_public_rest(shared).await;
     let response = client.get(format!("{rest}/api/v3/klines"))
         .query(&[("symbol", sel.symbol.as_str()), ("interval",sel.interval.as_str()), ("limit","1000")])
         .send().await.map_err(|e| format!("History: {e}"))?;
     // Respect exchange throttling instead of hammering the endpoint.
     if response.status().as_u16() == 429 || response.status().as_u16() == 418 {
         let seconds = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(120).max(60);
+        public_cooldown(shared,Duration::from_secs(seconds));
         update(shared, generation, |m| m.disconnect(format!("Exchange rate limited requests; retrying after {seconds}s")));
         sleep(Duration::from_secs(seconds)).await;
         return Err("Exchange rate limit cooldown completed".into());
@@ -373,8 +416,10 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
         m.trades.clear();
         if let Some(cache)=cache {cache.enqueue(sel,m.archive.clone());}
     });
+    }
     let symbol = sel.symbol.to_ascii_lowercase();
-    let url = format!("{websocket}/stream?streams={symbol}@depth@100ms/{symbol}@trade/{symbol}@kline_{}",sel.interval);
+    let url = if depth_only {format!("{websocket}/stream?streams={symbol}@depth@100ms")}
+        else {format!("{websocket}/stream?streams={symbol}@depth@100ms/{symbol}@trade/{symbol}@kline_{}",sel.interval)};
     let (mut socket, _) = timeout(Duration::from_secs(15),connect_async(url))
         .await.map_err(|_| "WebSocket connection timeout".to_string())?
         .map_err(|e| format!("WebSocket: {e}"))?;
@@ -385,7 +430,7 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
     let mut book: Option<DepthBook> = None;
     let mut pending: Vec<(DepthUpdate, Instant)> = Vec::new();
     let mut pending_changes = 0_usize;
-    let snapshot = depth_snapshot(client, rest, &sel.symbol);
+    let snapshot = depth_snapshot(shared,client, rest, &sel.symbol);
     tokio::pin!(snapshot);
     loop {
         tokio::select! {
@@ -449,6 +494,7 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
                                 pending.push((event,start));
                             }
                         } else {
+                            if depth_only {return Err("Unexpected background market stream".into());}
                             let mut history_gap=false;
                             update(shared, generation, |m| {
                                 if channel.strip_prefix("kline_")==Some(sel.interval.as_str()) {
@@ -478,16 +524,22 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
     }
 }
 
-async fn binance(shared: Shared, sel: Selection, generation: u64, cache:&HistoryCache) {
+async fn binance(shared: Shared, sel: Selection, generation: u64, cache:Option<&HistoryCache>,depth_only:bool) {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(12)).build().expect("HTTP client");
     let mut delay = 2;
     loop {
         let began = Instant::now();
         let _ = binance_session(&shared, &sel, generation, &client,
-            "https://data-api.binance.vision", "wss://data-stream.binance.vision",Some(cache)).await;
+            "https://data-api.binance.vision", "wss://data-stream.binance.vision",cache,depth_only).await;
         if began.elapsed() > Duration::from_secs(60) { delay = 2; }
         sleep(Duration::from_secs(delay)).await;
         delay = (delay*2).min(60);
+    }
+}
+pub async fn run_background(shared:Shared,sel:Selection,generation:u64){
+    match sel.source{
+        Source::Demo=>demo(shared,sel,generation,true).await,
+        Source::Binance=>binance(shared,sel,generation,None,true).await,
     }
 }
 pub async fn run(shared: Shared, mut config: tokio::sync::watch::Receiver<(Selection,u64)>, cache:HistoryCache) {
@@ -495,8 +547,8 @@ pub async fn run(shared: Shared, mut config: tokio::sync::watch::Receiver<(Selec
         let (selection,generation) = config.borrow_and_update().clone();
         let worker = async {
             match selection.source {
-                Source::Demo => demo(shared.clone(),selection,generation).await,
-                Source::Binance => binance(shared.clone(),selection,generation,&cache).await,
+                Source::Demo => demo(shared.clone(),selection,generation,false).await,
+                Source::Binance => binance(shared.clone(),selection,generation,Some(&cache),false).await,
             }
         };
         tokio::select! { _ = worker => {}, changed = config.changed() => { if changed.is_err() { break; } } }
@@ -609,6 +661,65 @@ mod feed_tests {
     }
 
     #[tokio::test]
+    async fn background_depth_matches_without_chart_feed_and_fences_gaps(){
+        use crate::paper::{Account,Side};
+        let rules=InstrumentRules::from_exchange_info(&crate::instrument::fixture(),"BTCUSDT").unwrap();
+        let mut a=Account::default();
+        let b=Book{bids:vec![Level{price:Decimal::from(99),quantity:Decimal::from(10)}],
+            asks:vec![Level{price:Decimal::from(101),quantity:Decimal::from(10)}]};
+        a.execute("BTCUSDT",Side::Buy,Decimal::ONE,&b,(0,1),&rules).unwrap();
+        let order=a.place_limit("BTCUSDT",Side::Buy,Decimal::ONE,Decimal::from(101),rules.limit.as_ref().unwrap()).unwrap();
+        let selected=Selection{source:Source::Binance,symbol:"ETHUSDT".into(),interval:"5m".into()};
+        let sel=Selection::default();
+        let mut e=crate::Engine::new(selected,Account::default(),a);
+        let generation=e.next_generation();
+        e.background.insert(sel.symbol.clone(),Market::new(sel.clone(),generation));
+        let shared=Arc::new(Mutex::new(e));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest=format!("http://{}",listener.local_addr().unwrap());
+        // The fixture deliberately offers no klines or trades endpoint.
+        let router=Router::new()
+            .route("/api/v3/exchangeInfo",get(||async{Json(crate::instrument::fixture())}))
+            .route("/api/v3/depth",get(||async{Json(json!({"lastUpdateId":100,"bids":[["99","5"]],"asks":[["101","4"]]}))}));
+        let rest_task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap();});
+        let ws_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws=format!("ws://{}",ws_listener.local_addr().unwrap());
+        let engine=shared.clone();
+        let session=tokio::spawn(async move{
+            binance_session(&engine,&sel,generation,&reqwest::Client::new(),&rest,&ws,None,true).await
+        });
+        let (stream,_)=timeout(Duration::from_secs(5),ws_listener.accept()).await.unwrap().unwrap();
+        let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
+        socket.send(packet(101,102,json!([["99","7"]]),json!([]))).await.unwrap();
+        until(||shared.lock().unwrap().background["BTCUSDT"].fresh()).await;
+        {
+            let mut e=shared.lock().unwrap();
+            assert!(!e.market.fresh());
+            let m=&e.background["BTCUSDT"];
+            assert!(m.candles.is_empty()&&m.trades.is_empty());
+            assert_eq!(m.execution_key(),Some((0,102)));
+            let mut cursor=0;
+            let (_,candidate)=crate::prepare_resting(&e,&mut cursor).unwrap().unwrap();
+            assert_eq!(candidate.snapshot(true).fills[0].order_id,Some(order.id));
+            assert!(!candidate.has_open_orders());
+            e.binance=candidate;
+        }
+        socket.send(packet(103,103,json!([["100","8"]]),json!([]))).await.unwrap();
+        until(||shared.lock().unwrap().binance.position("BTCUSDT").unwrap().mark==Decimal::new(1005,1)).await;
+        socket.send(packet(105,105,json!([["100","99"]]),json!([]))).await.unwrap();
+        let error=timeout(Duration::from_secs(5),session).await.unwrap().unwrap().unwrap_err();
+        assert!(error.contains("gap"));
+        {
+            let mut e=shared.lock().unwrap();
+            assert!(!e.background["BTCUSDT"].fresh());
+            assert_eq!(e.tracking()["BTCUSDT"]["status"],"reconnecting");
+            e.background.remove("BTCUSDT");
+        }
+        update(&shared,generation,|_|panic!("Removed background worker must be fenced"));
+        rest_task.abort();
+    }
+
+    #[tokio::test]
     async fn websocket_snapshot_bridge_and_gap_disable_execution_until_resync() {
         let selection=Selection::default();
         let shared=Arc::new(Mutex::new(crate::Engine::new(selection.clone(),Default::default(),Default::default())));
@@ -648,7 +759,7 @@ mod feed_tests {
             let ws_base=ws_base.clone();
             let session_cache=cache.clone();
             let task=tokio::spawn(async move {
-                binance_session(&engine,&sel,generation,&reqwest::Client::new(),&rest,&ws_base,Some(&session_cache)).await
+                binance_session(&engine,&sel,generation,&reqwest::Client::new(),&rest,&ws_base,Some(&session_cache),false).await
             });
             let (stream,_)=timeout(Duration::from_secs(5),ws_listener.accept()).await.unwrap().unwrap();
             let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();

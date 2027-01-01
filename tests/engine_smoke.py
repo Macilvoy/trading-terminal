@@ -93,10 +93,17 @@ def check(proc):
     else:raise AssertionError("Crossing limit did not fill")
     assert sum(Decimal(f["quantity"]) for f in matching)==Decimal("0.001")
     assert all(Decimal(f["price"])<=Decimal(price) for f in matching)
+    prior_mark_time=api("state")["account"]["positions"]["BTCUSDT"]["mark_time"]
     new_gen = api("select", dict(market["selection"], symbol="ETHUSDT"))["generation"]
     assert new_gen != gen
     api("paper/orders", dict(order, quantity="0.001"), 400)
     wait_market(proc)
+    for _ in range(80):
+        s=api("state")
+        track=s["tracking"].get("BTCUSDT",{})
+        if track.get("status")=="live" and track.get("background") and s["account"]["positions"]["BTCUSDT"]["mark_time"]>prior_mark_time:break
+        time.sleep(.1)
+    else:raise AssertionError("Off-chart holding did not receive a fresh background mark")
     assert api("automation/start", dict(rules, generation=new_gen))["running"]
     api("paper/orders", dict(order, generation=new_gen, quantity="0.01"), 400)
     assert not api("automation/stop", {})["running"]
@@ -124,6 +131,12 @@ def main():
                     assert len(state["account"]["open_orders"]) == 1
                     assert state["account"]["open_orders"][0]["symbol"] == "ETHUSDT"
                     assert Decimal(state["account"]["reserved_cash"]) == Decimal("100.1")
+                    for _ in range(80):
+                        state=api("state")
+                        track=state["tracking"].get("ETHUSDT",{})
+                        if track.get("status")=="live" and track.get("background") and track.get("limit_ready"):break
+                        time.sleep(.1)
+                    else:raise AssertionError("Restart did not track off-chart resting order")
                     api("paper/cancel",{"id":state["account"]["open_orders"][0]["id"],"generation":state["market"]["generation"]})
                     assert Decimal(api("state")["account"]["reserved_cash"]) == 0
                     assert not state["automation"]["running"]

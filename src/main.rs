@@ -3,6 +3,7 @@
 #[cfg(all(windows, feature = "desktop"))]
 mod desktop;
 mod market;
+mod background;
 mod instrument;
 mod history;
 mod depth;
@@ -19,13 +20,34 @@ use paper::{Account,Side};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json,Value};
-use std::{sync::{Arc,Mutex}, str::FromStr};
+use std::{collections::BTreeMap,sync::{Arc,Mutex}, str::FromStr,time::Instant};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use automation::Automation;
 
-pub struct Engine { market:Market, demo:Account, binance:Account, automation:Automation, paper_error:Option<String> }
+pub struct Engine { market:Market, demo:Account, binance:Account, automation:Automation, paper_error:Option<String>,
+    background:BTreeMap<String,Market>, generation_counter:u64,
+    demo_marks:BTreeMap<String,Decimal>,rest_retry_until:Option<Instant> }
 impl Engine {
-    fn new(sel:Selection,demo:Account,binance:Account)->Self { Self {market:Market::new(sel,market::now_ms()),demo,binance,automation:Automation::default(),paper_error:None} }
+    fn new(sel:Selection,demo:Account,binance:Account)->Self {
+        let generation=market::now_ms();
+        Self {market:Market::new(sel,generation),demo,binance,automation:Automation::default(),paper_error:None,
+            background:BTreeMap::new(),generation_counter:generation,demo_marks:BTreeMap::new(),rest_retry_until:None}
+    }
+    fn next_generation(&mut self)->u64 {self.generation_counter+=1;self.generation_counter}
+    fn feeds(&self)->impl Iterator<Item=&Market>{std::iter::once(&self.market).chain(self.background.values())}
+    fn tracking(&self)->BTreeMap<String,Value>{
+        let mut result=BTreeMap::new();
+        for m in self.feeds(){
+            let age=m.last_book.map(|t|t.elapsed().as_millis() as u64);
+            let status=if m.fresh(){"live"}else if m.status=="ready"{"stale"}else{m.status};
+            result.insert(m.selection.symbol.clone(),json!({"status":status,"age_ms":age,"detail":m.detail,
+                "background":m.generation!=self.market.generation,"limit_ready":m.fresh()&&m.instrument.as_ref().is_some_and(|r|r.limit.is_some())}));
+        }
+        for symbol in self.account(self.market.selection.source).tracked_symbols(){
+            result.entry(symbol).or_insert_with(||json!({"status":"queued","detail":"Waiting for a background subscription slot","background":true,"limit_ready":false}));
+        }
+        result
+    }
     fn account_mut(&mut self,source:Source)->&mut Account { match source {Source::Demo=>&mut self.demo,Source::Binance=>&mut self.binance} }
     fn account(&self,source:Source)->&Account { match source {Source::Demo=>&self.demo,Source::Binance=>&self.binance} }
 }
@@ -65,7 +87,7 @@ struct Cursor {
     fill: Option<u64>,
 }
 async fn snapshot(State(app):State<App>, Query(cursor):Query<Cursor>)->Json<Value> {
-    let (m,account,automation,tail,same_fills,fill_id,paper_error)={
+    let (m,account,automation,tail,same_fills,fill_id,paper_error,tracking)={
         let e=app.engine.lock().expect("engine lock");
         let a = e.account(e.market.selection.source);
         let same = cursor.generation == Some(e.market.generation);
@@ -74,11 +96,11 @@ async fn snapshot(State(app):State<App>, Query(cursor):Query<Cursor>)->Json<Valu
         let mut m = e.market.clone();
         if m.selection.source==Source::Demo {m.research_bars=m.candles.iter().filter(|c|c.closed).count();}
         if tail { m.candles = vec![*m.candles.last().unwrap()]; }
-        (m, a.snapshot(!same_fills), e.automation.clone(), tail, same_fills, a.fill_id(),e.paper_error.clone())
+        (m, a.snapshot(!same_fills), e.automation.clone(), tail, same_fills, a.fill_id(),e.paper_error.clone(),e.tracking())
     };
     let age=m.last_book.map(|t|t.elapsed().as_millis() as u64);
     let fresh=m.fresh();
-    Json(json!({"tail":tail,"same_fills":same_fills,"fill_id":fill_id,"market":m,"fresh":fresh,"book_age_ms":age,"account":account,"automation":automation,"paper_error":paper_error,
+    Json(json!({"tail":tail,"same_fills":same_fills,"fill_id":fill_id,"market":m,"fresh":fresh,"book_age_ms":age,"account":account,"automation":automation,"paper_error":paper_error,"tracking":tracking,"background_limit":background::MAX_BACKGROUND,
         "symbols":market::SYMBOLS,"intervals":market::INTERVALS,"fee_bps":paper::FEE_BPS,"max_order_notional":paper::MAX_ORDER_NOTIONAL}))
 }
 async fn select_market(State(app):State<App>,headers:HeaderMap,Json(sel):Json<Selection>)->Result<Json<Value>,ApiError> {
@@ -89,7 +111,10 @@ async fn select_market(State(app):State<App>,headers:HeaderMap,Json(sel):Json<Se
     if e.market.selection==sel { return Ok(Json(json!({"generation":e.market.generation}))); }
     e.automation.stop("Market selection changed; automation stopped");
     e.paper_error=None;
-    let generation=e.market.generation+1;
+    let generation=e.next_generation();
+    // Fence any worker whose source or role no longer matches before releasing
+    // the lock. The supervisor aborts its socket at the next tick.
+    e.background.retain(|symbol,m|m.selection.source==sel.source&&symbol!=&sel.symbol);
     e.market=Market::new(sel.clone(),generation);
     app.config.send_replace((sel,generation));
     Ok(Json(json!({"generation":generation})))
@@ -126,7 +151,7 @@ fn prepare_fill(e:&Engine,side:Side,qty:Decimal,generation:u64)->Result<(Source,
     if e.market.generation!=generation{return Err("Market selection changed; review the order again".into());}
     if !e.market.fresh(){return Err("Order book is stale or disconnected".into());}
     let source=e.market.selection.source;let symbol=&e.market.selection.symbol;
-    let key=(e.market.generation,e.market.last_book_id.ok_or("No order book")?);
+    let key=e.market.execution_key().ok_or("No order book")?;
     let mut candidate=e.account(source).clone();
     let rules=e.market.instrument.as_ref().ok_or("Instrument metadata unavailable")?;
     let fill=candidate.execute(symbol,side,qty,&e.market.book,key,rules)?;
@@ -138,8 +163,11 @@ async fn commit_account(app:&App,source:Source,mut account:Account)->Result<(),S
     let store=app.store.clone();let persisted=account.clone();
     tokio::task::spawn_blocking(move||store.save(source,&persisted)).await.map_err(|e|e.to_string())??;
     let mut e=app.engine.lock().expect("engine lock");
-    if e.market.selection.source==source && e.market.fresh(){
-        if let Some(mark)=e.market.book.mid(){account.mark(&e.market.selection.symbol,mark);}
+    // Market data can advance while the candidate is on the blocking writer.
+    // Keep fresher marks for every still-held asset, not only the chart symbol.
+    account.merge_marks(e.account(source));
+    for m in e.feeds().filter(|m|m.selection.source==source&&m.fresh()){
+        if let (Some(mark),Some(time))=(m.book.mid(),m.last_book_ms){account.mark_at(&m.selection.symbol,mark,time);}
     }
     *e.account_mut(source)=account;e.paper_error=None;Ok(())
 }
@@ -211,21 +239,40 @@ async fn paper_cancel(State(app):State<App>,headers:HeaderMap,Json(req):Json<Can
         Ok(Json(order))
     }).await.map_err(|e|err(e.to_string()))?
 }
+// Round-robin across current and background feeds. One durable fill per pass;
+// do not let a frequently changing chart book starve other working markets.
+fn prepare_resting(e:&Engine,cursor:&mut usize)->Result<Option<(Source,Account)>,String>{
+    let source=e.market.selection.source;
+    if e.automation.running{return Ok(None);}
+    let account=e.account(source);
+    if !account.has_open_orders(){return Ok(None);}
+    let markets:Vec<_>=e.feeds().collect();
+    let start=*cursor%markets.len();
+    for offset in 0..markets.len(){
+        let index=(start+offset)%markets.len();
+        let m=markets[index];
+        if m.selection.source!=source || !m.fresh() || !account.has_orders_for(&m.selection.symbol){continue;}
+        let Some(rules)=m.instrument.as_ref().and_then(|r|r.limit.as_ref()) else{continue};
+        let Some(key)=m.execution_key() else{continue};
+        if account.book_used(&m.selection.symbol,key)||!account.can_match_limit(&m.selection.symbol,&m.book,rules){continue;}
+        let mut candidate=account.clone();
+        *cursor=index+1;
+        if candidate.match_limit(&m.selection.symbol,&m.book,key,rules)?.is_some(){
+            return Ok(Some((source,candidate)));
+        }
+    }
+    *cursor=start+1;
+    Ok(None)
+}
 async fn resting_loop(app:App){
+    let mut cursor=0;
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let _gate=app.execution.lock().await;
         let candidate={
             let mut e=app.engine.lock().expect("engine lock");
-            let m=&e.market;
-            let source=m.selection.source;
-            if !m.fresh() || e.automation.running || !e.account(source).has_orders_for(&m.selection.symbol){continue;}
-            let Some(rules)=m.instrument.as_ref().and_then(|r|r.limit.as_ref()) else{continue};
-            let Some(id)=m.last_book_id else{continue};
-            let mut account=e.account(source).clone();
-            match account.match_limit(&m.selection.symbol,&m.book,(m.generation,id),rules){
-                Ok(Some(_))=>Some((source,account)),
-                Ok(None)=>None,
+            match prepare_resting(&e,&mut cursor){
+                Ok(candidate)=>candidate,
                 Err(message)=>{e.paper_error=Some(message);None}
             }
         };
@@ -361,6 +408,7 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8765").await?;
     let (cache,history_writer)=history::HistoryCache::start(store.directory());
     let market_task=tokio::spawn(market::run(engine.clone(),rx,cache));
+    let background_task=tokio::spawn(background::run(engine.clone()));
     let state=App{engine,config,store,execution:Arc::new(AsyncMutex::new(())),
         screener:Arc::new(AsyncMutex::new(screener::Cache::default())),client:reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build()?};
     #[cfg(all(windows, feature = "desktop"))]
@@ -387,7 +435,10 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     tokio::signal::ctrl_c().await?;
     let _ = close.send(());
     market_task.abort();
+    background_task.abort();
     let _=market_task.await;
+    let _=background_task.await;
+    {let mut e=shutdown_state.engine.lock().expect("engine lock");e.background.clear();e.market.disconnect("Shutting down".into());}
     let _=history_writer.await;
     // Let a pending simulated fill finish its durable write before shutting down.
     {

@@ -26,12 +26,18 @@
 
 - Durable limit buys and sells, distinct spot limit price/quantity/notional filters, reserved balances and price-aware sizing.
 - Marketable fills at observed opposite depth with partial quantities, remainder tracking, cancellation and open-orders UI.
-- Selected-market-only matching; inactive markets pause and retain reserves. Stop orders, independent streams for all open markets and passive queue modeling remain pending.
+- Background matching is now available in the active source (see below). Stop orders and passive queue modeling remain pending.
+
+## Background markets and portfolio valuation
+
+- Up to eight depth-only background subscriptions in the active paper source, prioritized by open orders then held assets, with fenced promotion and cancellation.
+- Independent mark timestamps, per-symbol snapshot consumption, round-robin resting fills, shared REST cooldown and visible subscription status.
+- Queue markets beyond the cap and pause the inactive source; wider market coverage and equity-history analytics remain pending.
 
 ## Next — data fidelity and reliability
 
 - Validate sustained feed load and repair gaps beyond the recent REST window.
-- Keep independent position marks for inactive instruments. Add a configurable watchlist, paper balance settings and ledger backup/recovery.
+- Add a configurable watchlist, paper balance settings and ledger backup/recovery.
 - Measure release builds with realistic traffic. Separate feed parse, lock wait, strategy processing, persistence and screen-update timing.
 
 ## Later — analysis and simulation

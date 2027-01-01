@@ -97,7 +97,7 @@
     <section class="portfolio panel">
       <div class="panel-title"><h2>Paper portfolio</h2><span id="accountMode" class="tiny">BINANCE PAPER</span></div>
       <div class="portfolio-metrics">
-        <div><span>Estimated equity</span><strong id="equity">—</strong><small>USDT · last observed marks</small></div>
+        <div><span>Estimated equity</span><strong id="equity">—</strong><small id="markCoverage">USDT · last observed marks</small></div>
         <div><span>Available cash</span><strong id="cash">—</strong></div>
         <div><span>Realized P&L</span><strong id="realized">—</strong></div>
         <div><span>Simulated fees</span><strong id="fees">—</strong></div>
@@ -105,7 +105,7 @@
       <div class="portfolio-tabs"><button class="tab active" data-tab="positions">Positions <span id="positionCount">0</span></button><button class="tab" data-tab="orders">Open orders <span id="orderCount">0</span></button><button class="tab" data-tab="fills">Fill history <span id="fillCount">0</span></button></div>
       <div id="positions" class="table-wrap"></div><div id="orders" hidden>
         <div id="openOrders" class="table-wrap"></div>
-        <p class="orders-note">Only the selected live market is matched. Other markets are paused; balances stay reserved. Working orders can fill while viewing historical replay.</p>
+        <p class="orders-note">Matching continues on live background markets of the active paper source (up to eight beyond the chart). Queued or stale markets keep their reserves. Working orders can fill during historical replay.</p>
         <div id="openOrderStatus" class="form-status orders-note" role="status"></div>
       </div><div id="fills" class="table-wrap" hidden></div>
       
