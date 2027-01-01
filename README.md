@@ -37,7 +37,7 @@ Select **Stop loss** or **Trailing stop** to reserve a portion of an existing si
 
 The local worker checks fresh selected/background depth, latches the trigger when the best bid reaches or falls below it, and sells against visible bids subject to current market rules and the per-fill cap. Partial quantities remain triggered even if price recovers. Open orders show trigger, trailing peak, armed/triggered state and feed health. Cancellation releases the unfilled reserve. Trigger and peak changes persist with the ledger; a restarted terminal resumes from the last committed state. If a remaining quantity falls below instrument minimums it stays triggered until eligible or cancelled.
 
-These orders exist **only while this paper terminal is running with fresh tracked data**. Offline prices, spikes between worker passes and missing depth cannot be reconstructed; the execution price can differ substantially from the trigger. They are not exchange-native orders and never place trades on Binance. Do not run an older terminal version against a ledger containing protective orders: older versions do not understand the new order type.
+These orders can observe prices and execute **only while this paper terminal is running with fresh tracked data**. Offline prices, spikes between worker passes and missing depth cannot be reconstructed; the execution price can differ substantially from the trigger. They are not exchange-native orders and never place trades on Binance. Do not run an older terminal version against a ledger containing protective orders: older versions do not understand the new order type.
 
 ## First paper trade
 
