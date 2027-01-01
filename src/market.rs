@@ -706,7 +706,21 @@ mod feed_tests {
         }
         socket.send(packet(103,103,json!([["100","8"]]),json!([]))).await.unwrap();
         until(||shared.lock().unwrap().binance.position("BTCUSDT").unwrap().mark==Decimal::new(1005,1)).await;
-        socket.send(packet(105,105,json!([["100","99"]]),json!([]))).await.unwrap();
+        let stop_id={
+            let mut e=shared.lock().unwrap();
+            e.binance.place_protection("BTCUSDT",Decimal::ONE,crate::paper::ProtectionKind::StopLoss,Decimal::from(98),Decimal::from(100),&rules).unwrap().id
+        };
+        socket.send(packet(104,104,json!([["100","0"],["99","0"],["90","8"]]),json!([]))).await.unwrap();
+        until(||shared.lock().unwrap().background["BTCUSDT"].execution_key()==Some((0,104))).await;
+        {
+            let mut e=shared.lock().unwrap();
+            let mut cursor=0;
+            let (_,candidate)=crate::prepare_resting(&e,&mut cursor).unwrap().unwrap();
+            assert_eq!(candidate.snapshot(true).fills[0].order_id,Some(stop_id));
+            assert_eq!(candidate.snapshot(true).fills[0].price,Decimal::from(90));
+            e.binance=candidate;
+        }
+        socket.send(packet(106,106,json!([["100","99"]]),json!([]))).await.unwrap();
         let error=timeout(Duration::from_secs(5),session).await.unwrap().unwrap().unwrap_err();
         assert!(error.contains("gap"));
         {

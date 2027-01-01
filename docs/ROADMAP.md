@@ -26,13 +26,18 @@
 
 - Durable limit buys and sells, distinct spot limit price/quantity/notional filters, reserved balances and price-aware sizing.
 - Marketable fills at observed opposite depth with partial quantities, remainder tracking, cancellation and open-orders UI.
-- Background matching is now available in the active source (see below). Stop orders and passive queue modeling remain pending.
+- Background matching is now available in the active source (see below). Protective order support is described below; passive queue modeling remains pending.
 
 ## Background markets and portfolio valuation
 
 - Up to eight depth-only background subscriptions in the active paper source, prioritized by open orders then held assets, with fenced promotion and cancellation.
 - Independent mark timestamps, per-symbol snapshot consumption, round-robin resting fills, shared REST cooldown and visible subscription status.
 - Queue markets beyond the cap and pause the inactive source; wider market coverage and equity-history analytics remain pending.
+
+## Paper execution — protective orders
+
+- Sell-only fixed best-bid stop loss and percent trailing stop; shared reservations, quantity sizing, durable peak/trigger state, partial market-style fills and cancellation.
+- Selected and background market support, explicit stale/queued/triggered UI, no fill inference from unavailable or historical prices.
 
 ## Next — data fidelity and reliability
 
@@ -44,7 +49,7 @@
 
 - Configurable indicator periods, saved chart layouts, annotations, price alerts and multiple panes.
 - Longer local history with reproducible datasets and walk-forward experiments.
-- Stop orders, trailing stops and more realistic passive liquidity/queue assumptions.
+- More realistic passive liquidity/queue assumptions, conditional buy entries and linked orders.
 - Optional local research assistance outside the trading loop.
 
 Live trading, exchange credentials, leverage and withdrawals remain outside this project scope. Any future change to that boundary requires a separate explicit request and review.

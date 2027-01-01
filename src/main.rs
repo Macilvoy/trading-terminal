@@ -41,10 +41,10 @@ impl Engine {
             let age=m.last_book.map(|t|t.elapsed().as_millis() as u64);
             let status=if m.fresh(){"live"}else if m.status=="ready"{"stale"}else{m.status};
             result.insert(m.selection.symbol.clone(),json!({"status":status,"age_ms":age,"detail":m.detail,
-                "background":m.generation!=self.market.generation,"limit_ready":m.fresh()&&m.instrument.as_ref().is_some_and(|r|r.limit.is_some())}));
+                "background":m.generation!=self.market.generation,"market_ready":m.fresh()&&m.instrument.is_some(),"limit_ready":m.fresh()&&m.instrument.as_ref().is_some_and(|r|r.limit.is_some())}));
         }
         for symbol in self.account(self.market.selection.source).tracked_symbols(){
-            result.entry(symbol).or_insert_with(||json!({"status":"queued","detail":"Waiting for a background subscription slot","background":true,"limit_ready":false}));
+            result.entry(symbol).or_insert_with(||json!({"status":"queued","detail":"Waiting for a background subscription slot","background":true,"market_ready":false,"limit_ready":false}));
         }
         result
     }
@@ -126,7 +126,7 @@ struct Order {
     use_max:bool,
 }
 #[derive(Deserialize)]
-struct MaxOrder { side:Side, generation:u64, #[serde(default="full_percent")] percent:u32, limit_price:Option<String> }
+struct MaxOrder { side:Side, generation:u64, #[serde(default="full_percent")] percent:u32, limit_price:Option<String>, #[serde(default)] protective:bool }
 fn full_percent()->u32 {100}
 async fn max_order(State(app):State<App>,headers:HeaderMap,Json(req):Json<MaxOrder>)->Result<Json<Value>,ApiError>{
     guard(&headers)?;
@@ -136,6 +136,12 @@ async fn max_order(State(app):State<App>,headers:HeaderMap,Json(req):Json<MaxOrd
     let m=&e.market;
     let rules=m.instrument.as_ref().ok_or_else(||err("Instrument metadata unavailable"))?;
     let account=e.account(m.selection.source);
+    if req.protective {
+        if req.side!=Side::Sell || req.limit_price.is_some(){return Err(err("Protective orders are sell-only"));}
+        let bid=m.book.bids.first().ok_or_else(||err("No fresh best bid"))?.price;
+        let qty=account.max_protective_quantity(&m.selection.symbol,bid,rules,req.percent);
+        return Ok(Json(json!({"quantity":qty.to_string()})));
+    }
     if let Some(price)=req.limit_price {
         let price=Decimal::from_str(&price).map_err(|_|err("Enter a decimal limit price"))?;
         let limit=rules.limit.as_ref().ok_or_else(||err("Limit orders unavailable for this instrument"))?;
@@ -222,6 +228,34 @@ async fn paper_limit(State(app):State<App>,headers:HeaderMap,Json(req):Json<Limi
     }).await.map_err(|e|err(e.to_string()))?
 }
 #[derive(Deserialize)]
+struct ProtectionRequest {side:Side,kind:paper::ProtectionKind,quantity:String,value:String,generation:u64,#[serde(default)]use_max:bool}
+async fn paper_protection(State(app):State<App>,headers:HeaderMap,Json(req):Json<ProtectionRequest>)->Result<Json<paper::LimitOrder>,ApiError>{
+    guard(&headers)?;
+    if req.side!=Side::Sell{return Err(err("Protective orders are sell-only"));}
+    let qty=Decimal::from_str(&req.quantity).map_err(|_|err("Enter a decimal quantity"))?;
+    let value=Decimal::from_str(&req.value).map_err(|_|err("Enter a decimal stop price or trailing percentage"))?;
+    tokio::spawn(async move {
+        let _gate=app.execution.lock().await;
+        let (source,account,order)={
+            let e=app.engine.lock().expect("engine lock");
+            let m=&e.market;
+            if m.generation!=req.generation || !m.fresh(){return Err(err("Market selection changed or order book is stale"));}
+            if e.automation.running{return Err(err("Stop automation before placing paper orders"));}
+            let rules=m.instrument.as_ref().ok_or_else(||err("Instrument metadata unavailable"))?;
+            let bid=m.book.bids.first().ok_or_else(||err("No fresh best bid"))?.price;
+            let mut account=e.account(m.selection.source).clone();
+            let qty=if req.use_max {
+                rules.validate_quantity(qty).map_err(err)?;
+                qty.min(account.max_protective_quantity(&m.selection.symbol,bid,rules,100))
+            }else{qty};
+            let order=account.place_protection(&m.selection.symbol,qty,req.kind,value,bid,rules).map_err(err)?;
+            (m.selection.source,account,order)
+        };
+        commit_account(&app,source,account).await.map_err(err)?;
+        Ok(Json(order))
+    }).await.map_err(|e|err(e.to_string()))?
+}
+#[derive(Deserialize)]
 struct CancelRequest {id:u64,generation:u64}
 async fn paper_cancel(State(app):State<App>,headers:HeaderMap,Json(req):Json<CancelRequest>)->Result<Json<paper::LimitOrder>,ApiError>{
     guard(&headers)?;
@@ -252,12 +286,12 @@ fn prepare_resting(e:&Engine,cursor:&mut usize)->Result<Option<(Source,Account)>
         let index=(start+offset)%markets.len();
         let m=markets[index];
         if m.selection.source!=source || !m.fresh() || !account.has_orders_for(&m.selection.symbol){continue;}
-        let Some(rules)=m.instrument.as_ref().and_then(|r|r.limit.as_ref()) else{continue};
+        let Some(rules)=m.instrument.as_ref() else{continue};
         let Some(key)=m.execution_key() else{continue};
-        if account.book_used(&m.selection.symbol,key)||!account.can_match_limit(&m.selection.symbol,&m.book,rules){continue;}
+        if !account.needs_resting_update(&m.selection.symbol,&m.book,key,rules){continue;}
         let mut candidate=account.clone();
         *cursor=index+1;
-        if candidate.match_limit(&m.selection.symbol,&m.book,key,rules)?.is_some(){
+        if candidate.process_resting(&m.selection.symbol,&m.book,key,rules)?{
             return Ok(Some((source,candidate)));
         }
     }
@@ -315,7 +349,7 @@ async fn start_automation(State(app):State<App>,headers:HeaderMap,Json(req):Json
     let mut e=app.engine.lock().expect("engine lock");
     if e.automation.running{return Err(err("Automation already running"));}
     if !e.market.fresh()||e.market.generation!=req.generation{return Err(err("Choose a connected market"));}
-    if e.account(e.market.selection.source).has_open_orders(){return Err(err("Cancel open paper limit orders before starting automation"));}
+    if e.account(e.market.selection.source).has_open_orders(){return Err(err("Cancel open paper orders before starting automation"));}
     if e.account(e.market.selection.source).quantity(&e.market.selection.symbol)>Decimal::ZERO{return Err(err("Close the current market's manual paper position before starting automation"));}
     let closed=e.market.research_history().iter().filter(|c|c.closed).count();
     if closed<req.rules.warmup(){return Err(err("Not enough closed candles"));}
@@ -419,7 +453,7 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     let app=Router::new().route("/",get(index)).route("/style.css",get(css)).route("/app.js",get(js))
         .route("/api/state",get(snapshot)).route("/api/select",post(select_market))
         .route("/api/paper/orders",post(paper_order)).route("/api/paper/max",post(max_order))
-        .route("/api/paper/limit",post(paper_limit)).route("/api/paper/cancel",post(paper_cancel))
+        .route("/api/paper/protection",post(paper_protection)).route("/api/paper/limit",post(paper_limit)).route("/api/paper/cancel",post(paper_cancel))
         .route("/api/backtest",post(backtest)).route("/api/optimize",post(optimize))
         .route("/api/automation/start",post(start_automation)).route("/api/automation/stop",post(stop_automation))
         .route("/api/screener",get(market_screener))

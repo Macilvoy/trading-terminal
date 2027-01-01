@@ -33,6 +33,43 @@ pub struct Fill {
 pub struct LimitOrder {
     pub id:u64, pub time:u64, pub symbol:String,pub side:Side,
     pub quantity:Decimal,pub remaining:Decimal,pub price:Decimal,
+    // Old ledgers contain only limit orders. Price is the trigger for protection.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub protection:Option<Protection>,
+}
+#[derive(Debug,Clone,Copy,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum ProtectionKind { StopLoss, TrailingStop }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="kind",rename_all="snake_case")]
+pub enum Protection {
+    StopLoss { triggered:bool },
+    TrailingStop { percent:Decimal,peak:Decimal,triggered:bool },
+}
+impl Protection {
+    fn triggered(&self)->bool {
+        match self {Self::StopLoss{triggered}|Self::TrailingStop{triggered,..}=>*triggered}
+    }
+    fn requires_observation(&self,bid:Decimal,price:Decimal)->bool {
+        !self.triggered() && (bid<=price || matches!(self,Self::TrailingStop{peak,..} if bid>*peak))
+    }
+    fn observe(&mut self,bid:Decimal,price:&mut Decimal)->bool {
+        if !self.requires_observation(bid,*price){return false;}
+        match self {
+            Self::StopLoss{triggered}=>*triggered=true,
+            Self::TrailingStop{percent,peak,triggered}=>{
+                if bid>*peak {*peak=bid;*price=trailing_price(*peak,*percent);}
+                if bid<=*price {*triggered=true;}
+            }
+        }
+        true
+    }
+}
+fn trailing_price(peak:Decimal,percent:Decimal)->Decimal {
+    peak*(Decimal::ONE-percent/Decimal::from(100))
+}
+fn protective_cap(rules:&InstrumentRules)->Decimal {
+    rules.max_notional.unwrap_or(Decimal::from(MAX_ORDER_NOTIONAL)).min(Decimal::from(MAX_ORDER_NOTIONAL))
 }
 fn next_order_id()->u64 {1}
 fn limit_cost(q:Decimal,p:Decimal)->Decimal {
@@ -126,7 +163,7 @@ impl Account {
     pub fn has_open_orders(&self)->bool {!self.open_orders.is_empty()}
     pub fn has_orders_for(&self,symbol:&str)->bool {self.open_orders.iter().any(|o|o.symbol==symbol)}
     pub fn can_match_limit(&self,symbol:&str,book:&Book,rules:&LimitRules)->bool{
-        self.open_orders.iter().any(|o|o.symbol==symbol&&rules.validate_price(o.price).is_ok()&&
+        self.open_orders.iter().any(|o|o.symbol==symbol&&o.protection.is_none()&&rules.validate_price(o.price).is_ok()&&
             match o.side {
                 Side::Buy=>book.asks.first().is_some_and(|l|l.price<=o.price),
                 Side::Sell=>book.bids.first().is_some_and(|l|l.price>=o.price)
@@ -157,10 +194,108 @@ impl Account {
             Side::Sell if quantity>self.available_quantity(symbol)=>return Err("Insufficient available asset balance (open orders reserve assets)".into()),
             _=>{}
         }
-        let order=LimitOrder{id:self.next_order_id,time:now_ms(),symbol:symbol.into(),side,quantity,remaining:quantity,price};
+        let order=LimitOrder{id:self.next_order_id,time:now_ms(),symbol:symbol.into(),side,quantity,remaining:quantity,price,protection:None};
         self.next_order_id=self.next_order_id.checked_add(1).ok_or("Order id overflow")?;
         self.open_orders.push(order.clone());
         Ok(order)
+    }
+    // Protective orders are locally triggered, sell-only reservations, not
+    // exchange-native stops. Size from the current best bid, not today's depth.
+    pub fn max_protective_quantity(&self,symbol:&str,bid:Decimal,rules:&InstrumentRules,percent:u32)->Decimal{
+        if bid<=Decimal::ZERO || !(1..=100).contains(&percent){return Decimal::ZERO;}
+        let upper=self.available_quantity(symbol).min(rules.max_quantity).min(Decimal::from(MAX_QUANTITY));
+        let cap=protective_cap(rules);
+        let mut lo=0_i64;
+        let mut hi=(rules.floor_quantity(upper)/rules.quantity_step).to_i64().unwrap_or(0);
+        while lo<hi {
+            let mid=lo+(hi-lo+1)/2;let q=Decimal::from(mid)*rules.quantity_step;
+            if q.checked_mul(bid).is_some_and(|n|n<=cap){lo=mid;}else{hi=mid-1;}
+        }
+        let q=rules.floor_quantity(Decimal::from(lo)*rules.quantity_step*Decimal::new(percent as i64,2));
+        if rules.validate_quantity(q).is_ok() && q.checked_mul(bid).is_some_and(|n|rules.validate_notional(n).is_ok()){q}else{Decimal::ZERO}
+    }
+    pub fn place_protection(&mut self,symbol:&str,quantity:Decimal,kind:ProtectionKind,value:Decimal,bid:Decimal,rules:&InstrumentRules)->Result<LimitOrder,String>{
+        if self.open_orders.len()>=MAX_OPEN_ORDERS{return Err("Too many open paper orders".into());}
+        if bid<=Decimal::ZERO{return Err("No fresh best bid".into());}
+        let (price,protection)=match kind {
+            ProtectionKind::StopLoss=>{
+                if value<=Decimal::ZERO || value>=bid || value.normalize().scale()>8 ||
+                    (rules.price_tick>Decimal::ZERO && value%rules.price_tick!=Decimal::ZERO){
+                    return Err("Stop price must be positive, below the current best bid and on the price tick (up to eight decimals)".into());
+                }
+                (value,Protection::StopLoss{triggered:false})
+            }
+            ProtectionKind::TrailingStop=>{
+                if value<Decimal::new(1,2) || value>Decimal::new(9999,2) || value.normalize().scale()>2{
+                    return Err("Trailing distance must be 0.01–99.99%, with up to two decimals".into());
+                }
+                (trailing_price(bid,value),Protection::TrailingStop{percent:value,peak:bid,triggered:false})
+            }
+        };
+        rules.validate_quantity(quantity)?;
+        if quantity>self.available_quantity(symbol){return Err("Insufficient available asset balance (open orders reserve assets)".into());}
+        let notional=quantity.checked_mul(bid).ok_or("Order value overflow")?;
+        if quantity>Decimal::from(MAX_QUANTITY) || notional>protective_cap(rules){
+            return Err("Protective order exceeds allowed size at the current best bid".into());
+        }
+        rules.validate_notional(notional)?;
+        let order=LimitOrder{id:self.next_order_id,time:now_ms(),symbol:symbol.into(),side:Side::Sell,quantity,remaining:quantity,price,protection:Some(protection)};
+        self.next_order_id=self.next_order_id.checked_add(1).ok_or("Order id overflow")?;
+        self.open_orders.push(order.clone());
+        Ok(order)
+    }
+    // Limit a triggered fragment to visible bids, market quantity/notional rules,
+    // the local per-fill cap and the remaining reserved quantity. Do not round up.
+    fn protective_fragment(o:&LimitOrder,book:&Book,rules:&InstrumentRules)->Option<(Decimal,Decimal)>{
+        let upper=o.remaining.min(rules.max_quantity).min(Decimal::from(MAX_QUANTITY))
+            .min(book.bids.iter().map(|l|l.quantity).sum());
+        let cap=protective_cap(rules);
+        let mut lo=0_i64;
+        let mut hi=(rules.floor_quantity(upper)/rules.quantity_step).to_i64().unwrap_or(0);
+        while lo<hi {
+            let mid=lo+(hi-lo+1)/2;let q=Decimal::from(mid)*rules.quantity_step;
+            if walk_book(q,&book.bids).is_ok_and(|n|n<=cap){lo=mid;}else{hi=mid-1;}
+        }
+        let q=(Decimal::from(lo)*rules.quantity_step).normalize();
+        rules.validate_quantity(q).ok()?;
+        let n=walk_book(q,&book.bids).ok()?;
+        rules.validate_notional(n).ok()?;
+        (n>Decimal::ZERO).then_some((q,n))
+    }
+    // Observation can update a trailing peak or latch a stop even when manual
+    // execution consumed this snapshot. Execution still requires an unused key.
+    pub fn needs_resting_update(&self,symbol:&str,book:&Book,key:(u64,u64),rules:&InstrumentRules)->bool{
+        let Some(bid)=book.bids.first().map(|l|l.price) else{return false};
+        let unused=!self.book_used(symbol,key);
+        self.open_orders.iter().any(|o|o.symbol==symbol && o.protection.as_ref().is_some_and(|p|
+            p.requires_observation(bid,o.price) || (unused && p.triggered() && Self::protective_fragment(o,book,rules).is_some())))
+            || (unused && rules.limit.as_ref().is_some_and(|l|self.can_match_limit(symbol,book,l)))
+    }
+    pub fn process_resting(&mut self,symbol:&str,book:&Book,key:(u64,u64),rules:&InstrumentRules)->Result<bool,String>{
+        if !book.valid(){return Ok(false);}
+        let bid=book.bids[0].price;
+        let mut changed=false;
+        for o in self.open_orders.iter_mut().filter(|o|o.symbol==symbol){
+            if let Some(p)=&mut o.protection {changed|=p.observe(bid,&mut o.price);}
+        }
+        if self.book_used(symbol,key){return Ok(changed);}
+        // Triggered protection first, FIFO within each order class. A latched
+        // order is never rearmed after recovery, including after restart.
+        for index in 0..self.open_orders.len(){
+            let o=&self.open_orders[index];
+            if o.symbol!=symbol || !o.protection.as_ref().is_some_and(Protection::triggered){continue;}
+            let Some((q,n))=Self::protective_fragment(o,book,rules) else{continue;};
+            let id=o.id;
+            let mark=book.mid().ok_or("Invalid order book")?;
+            self.apply_fill(symbol,Side::Sell,q,n,n*Decimal::new(FEE_BPS,4),mark,key,Some(id))?;
+            self.open_orders[index].remaining-=q;
+            if self.open_orders[index].remaining.is_zero(){self.open_orders.remove(index);}
+            return Ok(true);
+        }
+        if let Some(limit)=&rules.limit {
+            if self.match_limit(symbol,book,key,limit)?.is_some(){return Ok(true);}
+        }
+        Ok(changed)
     }
     pub fn cancel_limit(&mut self,id:u64)->Result<LimitOrder,String>{
         let index=self.open_orders.iter().position(|o|o.id==id).ok_or("Open paper order not found (it may already be filled)")?;
@@ -175,7 +310,7 @@ impl Account {
         // the same displayed snapshot again after a successful simulated fill.
         for index in 0..self.open_orders.len(){
             let o=self.open_orders[index].clone();
-            if o.symbol!=symbol || rules.validate_price(o.price).is_err(){continue;}
+            if o.symbol!=symbol || o.protection.is_some() || rules.validate_price(o.price).is_err(){continue;}
             let levels=match o.side {Side::Buy=>&book.asks,Side::Sell=>&book.bids};
             let allowed=|l:&Level|match o.side{Side::Buy=>l.price<=o.price,Side::Sell=>l.price>=o.price};
             let visible:Decimal=levels.iter().take_while(|l|allowed(l)).map(|l|l.quantity).sum();
@@ -298,6 +433,64 @@ mod tests {
     fn d(n:i64)->Decimal { Decimal::from(n) }
     fn book()->Book {
         Book { bids:vec![Level{price:d(99),quantity:d(20)}], asks:vec![Level{price:d(101),quantity:d(2)},Level{price:d(102),quantity:d(20)}] }
+    }
+    fn quote(bid:i64,visible:i64)->Book {
+        Book{bids:vec![Level{price:d(bid),quantity:d(visible)}],asks:vec![Level{price:d(bid+1),quantity:d(20)}]}
+    }
+    #[test] fn stop_reserves_and_gaps_through_trigger_then_finishes_after_recovery(){
+        let mut a=Account::default();let rules=InstrumentRules::demo();
+        a.execute("BTCUSDT",Side::Buy,d(3),&book(),(0,1),&rules).unwrap();
+        assert_eq!(a.max_protective_quantity("BTCUSDT",d(99),&rules,50),Decimal::new(15,1));
+        let o=a.place_protection("BTCUSDT",d(2),ProtectionKind::StopLoss,d(90),d(99),&rules).unwrap();
+        assert_eq!(a.available_quantity("BTCUSDT"),d(1));
+        assert!(a.place_limit("BTCUSDT",Side::Sell,d(2),d(100),rules.limit.as_ref().unwrap()).is_err());
+        assert!(a.execute("BTCUSDT",Side::Sell,d(2),&book(),(0,2),&rules).is_err());
+        assert!(!a.needs_resting_update("BTCUSDT",&quote(95,5),(0,2),&rules));
+        assert!(!a.process_resting("BTCUSDT",&quote(95,5),(0,2),&rules).unwrap());
+        assert!(a.process_resting("BTCUSDT",&quote(85,1),(0,3),&rules).unwrap());
+        assert_eq!(a.fills[0].price,d(85));assert_eq!(a.fills[0].order_id,Some(o.id));
+        assert_eq!(a.open_orders[0].remaining,d(1));
+        assert!(a.open_orders[0].protection.as_ref().unwrap().triggered());
+        assert!(!a.process_resting("BTCUSDT",&quote(85,1),(0,3),&rules).unwrap());
+        assert!(a.process_resting("BTCUSDT",&quote(97,5),(0,4),&rules).unwrap());
+        assert_eq!(a.quantity("BTCUSDT"),d(1));assert!(!a.has_open_orders());
+    }
+    #[test] fn trailing_peak_and_latched_trigger_survive_reload_without_rearming(){
+        let mut a=Account::default();let mut rules=InstrumentRules::demo();
+        a.execute("BTCUSDT",Side::Buy,d(3),&book(),(0,1),&rules).unwrap();
+        rules.limit=None; // Protective paper orders require market rules only.
+        let o=a.place_protection("BTCUSDT",d(1),ProtectionKind::TrailingStop,d(10),d(99),&rules).unwrap();
+        assert_eq!(o.price,Decimal::new(891,1));
+        assert!(a.process_resting("BTCUSDT",&quote(120,4),(0,2),&rules).unwrap());
+        assert_eq!(a.open_orders[0].price,d(108));
+        assert!(!a.process_resting("BTCUSDT",&quote(110,4),(0,3),&rules).unwrap());
+        let mut a:Account=serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(a.open_orders[0].price,d(108));
+        // Manual use of this snapshot cannot suppress the stop observation.
+        a.execute("BTCUSDT",Side::Sell,d(1),&quote(108,4),(0,4),&rules).unwrap();
+        assert!(a.process_resting("BTCUSDT",&quote(108,4),(0,4),&rules).unwrap());
+        assert_eq!(a.open_orders[0].remaining,d(1));
+        assert!(a.open_orders[0].protection.as_ref().unwrap().triggered());
+        let mut a:Account=serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert!(a.process_resting("BTCUSDT",&quote(115,5),(0,5),&rules).unwrap());
+        assert_eq!(a.fills[0].price,d(115));assert_eq!(a.fills[0].order_id,Some(o.id));
+        assert!(!a.has_open_orders());
+    }
+    #[test] fn stop_respects_market_minimum_and_cancellation_releases_reserve(){
+        let mut a=Account::default();let mut rules=InstrumentRules::demo();
+        a.execute("BTCUSDT",Side::Buy,d(2),&quote(101,5),(0,1),&rules).unwrap();
+        rules.min_notional=d(100);
+        assert!(a.place_protection("BTCUSDT",d(1),ProtectionKind::StopLoss,d(101),d(101),&rules).is_err());
+        assert!(a.place_protection("BTCUSDT",d(1),ProtectionKind::TrailingStop,d(100),d(101),&rules).is_err());
+        assert!(a.place_protection("BTCUSDT",d(3),ProtectionKind::StopLoss,d(95),d(101),&rules).is_err());
+        let o=a.place_protection("BTCUSDT",d(1),ProtectionKind::StopLoss,d(95),d(101),&rules).unwrap();
+        assert!(a.process_resting("BTCUSDT",&quote(90,5),(0,2),&rules).unwrap());
+        assert_eq!(a.fills.len(),1);
+        assert!(a.open_orders[0].protection.as_ref().unwrap().triggered());
+        assert!(!a.needs_resting_update("BTCUSDT",&quote(90,5),(0,3),&rules));
+        assert_eq!(a.available_quantity("BTCUSDT"),d(1));
+        a.cancel_limit(o.id).unwrap();
+        assert_eq!(a.available_quantity("BTCUSDT"),d(2));
     }
     #[test] fn book_consumption_is_per_symbol_and_monotonic_across_handoffs(){
         let mut a=Account::default();let rules=InstrumentRules::demo();let limit=rules.limit.as_ref().unwrap();

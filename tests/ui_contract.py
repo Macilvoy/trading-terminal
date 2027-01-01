@@ -35,7 +35,7 @@ def snapshot():
         last=close
     px = candles[-1]["close"]
     book = {k:[{"price":str(px*(1+s*.00008*i)), "quantity":str(i*0.05+0.2)} for i in range(1,21)] for k,s in [("bids",-1),("asks",1)]}
-    return {"market":{"selection":selection,"generation":generation,"candles":candles,"instrument":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"10","max_notional":None,"limit":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"100","max_notional":None,"price_tick":"0.01"}},"research_bars":299,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
+    return {"market":{"selection":selection,"generation":generation,"candles":candles,"instrument":{"price_tick":"0.01","quantity_step":"0.00001","min_notional":"5","max_quantity":"10","max_notional":None,"limit":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"100","max_notional":None,"price_tick":"0.01"}},"research_bars":299,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
             "automation":automation,"fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills,"open_orders":orders,"available_cash":str(cash-sum(float(o["remaining"])*float(o["price"])*1.001 for o in orders if o["side"]=="buy"))},"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
 
 
@@ -64,6 +64,17 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path=="/api/paper/limit":
             assert body["generation"]==generation
             order=dict(id=77,time=int(time.time()*1000),symbol=selection["symbol"],side=body["side"],quantity=body["quantity"],remaining=body["quantity"],price=body["price"])
+            orders.append(order)
+            return self.respond(order)
+        if self.path=="/api/paper/protection":
+            assert body["generation"]==generation and body["side"]=="sell"
+            assert body["kind"] in ("stop_loss","trailing_stop")
+            p={"kind":body["kind"],"triggered":False}
+            trigger=body["value"]
+            if body["kind"]=="trailing_stop":
+                p.update(percent=body["value"],peak="100000")
+                trigger=str(Decimal(p["peak"])*(1-Decimal(p["percent"])/100))
+            order=dict(id=78,time=int(time.time()*1000),symbol=selection["symbol"],side="sell",quantity=body["quantity"],remaining=body["quantity"],price=trigger,protection=p)
             orders.append(order)
             return self.respond(order)
         if self.path=="/api/paper/cancel":
@@ -142,7 +153,30 @@ def main():
             assert page.locator("#startAuto").is_disabled()
             page.locator("#openOrders [data-cancel-id='77']").click()
             page.wait_for_function("document.querySelector('#orderCount').textContent==='0'")
+            positions["BTCUSDT"]={"quantity":"0.02","cost":"1900","mark":"97000","mark_time":int(time.time()*1000)}
+            for kind,value,expected in [("stop_loss","90000","Stop loss"),("trailing_stop","2.5","Trailing 2.5%")]:
+                page.locator("#orderType").select_option(kind)
+                assert page.locator("#buySide").is_disabled()
+                assert page.locator("#sellSide").get_attribute("aria-pressed")=="true"
+                assert page.locator("#submitOrder").is_disabled()
+                page.locator("#limitPrice").fill(value)
+                assert page.locator("#limitPrice").evaluate("x=>x.checkValidity()")
+                assert page.locator("#submitOrder").is_enabled()
+                for width,height in [(1366,768),(1280,720),(390,844)]:
+                    page.set_viewport_size({"width":width,"height":height})
+                    assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth"),(width,kind)
+                    assert page.locator("#orderPanel").evaluate("x=>x.scrollWidth<=x.clientWidth+1 && x.scrollHeight<=x.clientHeight+1"),(width,kind)
+                page.set_viewport_size({"width":1366,"height":768})
+                page.locator("#maxQuantity").click()
+                page.wait_for_function("document.querySelector('#quantity').value==='0.01'")
+                page.locator("#submitOrder").click()
+                page.locator("#openOrders [data-cancel-id='78']").wait_for()
+                assert expected in page.locator("#openOrders").inner_text()
+                assert "Armed" in page.locator("#openOrders").inner_text()
+                page.locator("#openOrders [data-cancel-id='78']").click()
+                page.wait_for_function("document.querySelector('#orderCount').textContent==='0'")
             page.locator("#orderType").select_option("market")
+            page.locator("#buySide").click()
             assert not page.locator("#limitPriceRow").is_visible()
             page.locator("#showTape").click()
             assert page.locator("#marketTrades").is_visible()

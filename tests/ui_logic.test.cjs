@@ -221,3 +221,28 @@ test('background feed status shows live held marks, working resting orders and q
  run("state.tracking.ETHUSDT.status='stale';state.tracking.ETHUSDT.limit_ready=false;render()");
  assert.match(e.openOrders.innerHTML,/Stale/);assert.match(e.markCoverage.textContent,/0\/2 positions live/);
 });
+
+test('sell-only protective orders share sizing and cancellation; trailing trigger status is visible',async()=>{
+ const {elements:e,run,queues,calls}=setup();
+ run("state.market.instrument={quantity_step:'0.01',price_tick:'0.01',min_notional:'5',max_quantity:'100'};state.account.available_assets={BTCUSDT:'2'};pickOrderType('stop_loss')");
+ assert.equal(e.buySide.disabled,true);assert.equal(e.submitOrder.disabled,true);assert.equal(e.sellSide['aria-pressed'],'true');
+ e.limitPrice.value='130';e.limitPrice.listeners.input();assert.equal(e.submitOrder.disabled,true);
+ e.limitPrice.value='120';e.limitPrice.listeners.input();assert.equal(e.submitOrder.disabled,false);
+ queues.push({body:{quantity:'1'}});
+ await e.maxQuantity.listeners.click();
+ assert.equal(JSON.parse(calls.at(-1).options.body).protective,true);
+ assert.equal(e.orderTotal.textContent,'1 BTC');
+ queues.push({body:{id:50}});
+ await e.orderForm.listeners.submit({preventDefault(){}});
+ assert.equal(calls.at(-1).url,'/api/paper/protection');
+ assert.deepEqual(JSON.parse(calls.at(-1).options.body),{side:'sell',kind:'stop_loss',quantity:'1',value:'120',use_max:true,generation:1});
+ run("pickOrderType('trailing_stop')");
+ assert.equal(e.limitPrice.step,'0.01');assert.equal(e.limitPrice.max,'99.99');
+ e.limitPrice.value='100';e.limitPrice.listeners.input();assert.equal(e.submitOrder.disabled,true);
+ e.limitPrice.value='2.5';e.limitPrice.listeners.input();assert.equal(e.submitOrder.disabled,false);
+ run("state.account.open_orders=[{id:50,symbol:'ETHUSDT',side:'sell',quantity:'1',remaining:'0.5',price:'117',protection:{kind:'trailing_stop',percent:'2.5',peak:'120',triggered:true}}];state.tracking={ETHUSDT:{status:'live',background:true,market_ready:true,limit_ready:false}};render()");
+ assert.match(e.openOrders.innerHTML,/Trailing 2.5%/);assert.match(e.openOrders.innerHTML,/Peak 120/);assert.match(e.openOrders.innerHTML,/Triggered · awaiting fill · background/);
+ run("state.tracking.ETHUSDT.status='stale';render()");
+ assert.match(e.openOrders.innerHTML,/Stale · triggered/);
+ run("pickOrderType('market')");assert.equal(e.buySide.disabled,false);assert.equal(e.limitPriceRow.hidden,true);
+});

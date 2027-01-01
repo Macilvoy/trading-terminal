@@ -93,6 +93,17 @@ def check(proc):
     else:raise AssertionError("Crossing limit did not fill")
     assert sum(Decimal(f["quantity"]) for f in matching)==Decimal("0.001")
     assert all(Decimal(f["price"])<=Decimal(price) for f in matching)
+    protective=dict(generation=gen,side="sell",kind="stop_loss",value="1",quantity="0.0004")
+    api("paper/protection",dict(protective,side="buy"),400)
+    api("paper/protection",dict(protective,value="1000000000"),400)
+    maximum=api("paper/max",dict(sell,protective=True))["quantity"]
+    assert Decimal(maximum)>=Decimal("0.001")
+    stop=api("paper/protection",protective)
+    trail=api("paper/protection",dict(protective,kind="trailing_stop",value="90"))
+    assert stop["protection"]["kind"]=="stop_loss"
+    assert trail["protection"]["kind"]=="trailing_stop"
+    assert Decimal(api("state")["account"]["available_assets"]["BTCUSDT"])>=Decimal("0.0002")
+    api("paper/cancel",{"id":trail["id"],"generation":gen})
     prior_mark_time=api("state")["account"]["positions"]["BTCUSDT"]["mark_time"]
     new_gen = api("select", dict(market["selection"], symbol="ETHUSDT"))["generation"]
     assert new_gen != gen
@@ -104,10 +115,16 @@ def check(proc):
         if track.get("status")=="live" and track.get("background") and s["account"]["positions"]["BTCUSDT"]["mark_time"]>prior_mark_time:break
         time.sleep(.1)
     else:raise AssertionError("Off-chart holding did not receive a fresh background mark")
+    api("automation/start",dict(rules,generation=new_gen),400)
+    api("paper/cancel",{"id":stop["id"],"generation":new_gen})
     assert api("automation/start", dict(rules, generation=new_gen))["running"]
     api("paper/orders", dict(order, generation=new_gen, quantity="0.01"), 400)
     assert not api("automation/stop", {})["running"]
     api("paper/limit", {"generation":new_gen,"side":"buy","price":"1","quantity":"100"})
+    btc_gen=api("select",dict(market["selection"],symbol="BTCUSDT"))["generation"]
+    wait_market(proc)
+    api("paper/protection",dict(protective,generation=btc_gen,kind="trailing_stop",value="90"))
+
 
 
 def main():
@@ -128,8 +145,10 @@ def main():
                 else:
                     state = wait_market(proc)
                     assert len(state["account"]["fills"]) == 3
-                    assert len(state["account"]["open_orders"]) == 1
+                    assert len(state["account"]["open_orders"]) == 2
                     assert state["account"]["open_orders"][0]["symbol"] == "ETHUSDT"
+                    assert state["account"]["open_orders"][1]["protection"]["kind"] == "trailing_stop"
+                    assert Decimal(state["account"]["open_orders"][1]["remaining"])==Decimal("0.0004")
                     assert Decimal(state["account"]["reserved_cash"]) == Decimal("100.1")
                     for _ in range(80):
                         state=api("state")
@@ -139,6 +158,8 @@ def main():
                     else:raise AssertionError("Restart did not track off-chart resting order")
                     api("paper/cancel",{"id":state["account"]["open_orders"][0]["id"],"generation":state["market"]["generation"]})
                     assert Decimal(api("state")["account"]["reserved_cash"]) == 0
+                    api("paper/cancel",{"id":state["account"]["open_orders"][1]["id"],"generation":state["market"]["generation"]})
+                    assert not api("state")["account"]["open_orders"]
                     assert not state["automation"]["running"]
             finally:
                 proc.terminate()

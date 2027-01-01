@@ -268,7 +268,7 @@ footer b{color:var(--label);margin-left:4px}
   .side-selector{margin-top:12px}
 }
 
-#orderType{font-size:12px;padding:4px 7px;max-width:110px}
+#orderType{font-size:12px;padding:4px 7px;max-width:125px}
 .limit-price-row{display:flex;align-items:center;gap:7px;justify-content:space-between}
 .limit-price-row label{flex:1;white-space:nowrap}
 .limit-price-row input{width:47%;padding:6px 8px;font-size:13px}
@@ -277,3 +277,5 @@ footer b{color:var(--label);margin-left:4px}
 .portfolio-tabs{gap:12px;flex-wrap:wrap}
 .portfolio-tabs .tab{white-space:nowrap}
 .cancel-order{padding:5px 8px}
+
+.order-peak{display:block;font-size:11px;color:var(--muted)}

@@ -111,12 +111,12 @@
       
     </section>
     <section class="order-panel panel" id="orderPanel">
-      <div class="panel-title"><h2>Paper order</h2><select id="orderType" aria-label="Order type"><option value="market">Market</option><option value="limit">Limit</option></select></div>
+      <div class="panel-title"><h2>Paper order</h2><select id="orderType" aria-label="Order type"><option value="market">Market</option><option value="limit">Limit</option><option value="stop_loss">Stop loss</option><option value="trailing_stop">Trailing stop</option></select></div>
       <div class="side-selector"><button id="buySide" class="side-buy active" aria-pressed="true">Buy</button><button id="sellSide" class="side-sell" aria-pressed="false">Sell</button></div>
       <form id="orderForm">
         <div class="mini-metric"><span id="availableLabel">Available USDT</span><b id="availableAmount">—</b></div>
         <div id="limitPriceRow" class="limit-price-row" hidden>
-          <label for="limitPrice">Limit price (USDT)</label><input id="limitPrice" type="number" inputmode="decimal" min="0.00000001" step="any" placeholder="Price">
+          <label for="limitPrice" id="priceFieldLabel">Limit price (USDT)</label><input id="limitPrice" type="number" inputmode="decimal" min="0.00000001" step="any" placeholder="Price">
         </div>
         <label for="quantity" class="quantity-label">Quantity <span>Step <b id="quantityStep">—</b></span></label>
         <div class="quantity-group"><input id="quantity" type="number" inputmode="decimal" step="0.00000001" min="0.00000001" max="1000000" placeholder="0.00" required><b id="orderAsset">BTC</b></div>
@@ -126,7 +126,7 @@
           <button class="tool" type="button" data-percent="75" disabled>75%</button>
           <button id="maxQuantity" class="tool max-button" type="button" disabled>Max</button>
         </div>
-        <div class="mini-metric"><span>Order value</span><b id="estimated">—</b></div>
+        <div class="mini-metric"><span id="orderValueLabel">Order value</span><b id="estimated">—</b></div>
         <div class="mini-metric"><span>Fee · <span id="feeRate">0.10%</span></span><b id="estimatedFee">—</b></div>
         <div class="mini-metric"><span>Order limits</span><b id="orderLimit">2,500 USDT</b></div>
         <div class="mini-metric total"><span id="totalLabel">Est. cost</span><b id="orderTotal">—</b></div>

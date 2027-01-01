@@ -31,10 +31,18 @@ Choose **Limit** in the paper-order panel and enter your maximum buy or minimum 
 
 The active paper source keeps the selected market plus up to eight background subscriptions for open orders (prioritized) and held assets. Off-chart markets match against their own fresh synchronized depth; queued or disconnected markets remain reserved and paused. Switching sources pauses the other source’s ledger (select that source to resume or cancel its orders). On fresh opposite-side visible depth, a marketable order fills at the displayed price or better, up to the visible permitted quantity; a remainder stays open. At most one simulated execution uses each observed book snapshot, and no fill is inferred from a candle touch or queue position. Switching chart views or historical replay does not stop resting order matching. Cancel open orders before starting automated strategies. This is a local approximation, not an exchange matching engine.
 
+## Paper stop loss and trailing stop
+
+Select **Stop loss** or **Trailing stop** to reserve a portion of an existing simulated spot position. Both are sell-only. A fixed stop must be below the current best bid; trailing distance is 0.01–99.99% of the highest observed best bid since placement. The trailing trigger rises with new observed peaks and never falls. Use Max or a percentage to size from available assets and current bid value (not current visible depth). The preview is a current reference value, not expected proceeds.
+
+The local worker checks fresh selected/background depth, latches the trigger when the best bid reaches or falls below it, and sells against visible bids subject to current market rules and the per-fill cap. Partial quantities remain triggered even if price recovers. Open orders show trigger, trailing peak, armed/triggered state and feed health. Cancellation releases the unfilled reserve. Trigger and peak changes persist with the ledger; a restarted terminal resumes from the last committed state. If a remaining quantity falls below instrument minimums it stays triggered until eligible or cancelled.
+
+These orders exist **only while this paper terminal is running with fresh tracked data**. Offline prices, spikes between worker passes and missing depth cannot be reconstructed; the execution price can differ substantially from the trigger. They are not exchange-native orders and never place trades on Binance. Do not run an older terminal version against a ledger containing protective orders: older versions do not understand the new order type.
+
 ## First paper trade
 
 1. **Markets** opens BTC/USDT on five-minute candles. Wait for a fresh book. Binance public uses real data. Choose **Synthetic demo** explicitly to practice offline with an independent account.
-2. Choose a watchlist pair or open **Screener**, search by symbol and select a result. Only the selected market streams. Watchlist quotes show a timestamped 24-hour snapshot. The header shows the selected candle's change and the range of loaded bars.
+2. Choose a watchlist pair or open **Screener**, search by symbol and select a result. The selected market streams full chart data; held assets and working orders can receive depth-only background data. Watchlist quotes show a timestamped 24-hour snapshot. The header shows the selected candle's change and the range of loaded bars.
 3. Choose **Buy** and enter the quantity in base units, such as BTC. **Max** fills the highest permitted quantity. The 25%, 50% and 75% buttons are server-calculated fractions of that maximum, rounded down to the selected instrument’s quantity step. Preview the value, assumed fee and estimated cost, then click **Simulate buy**. Use **Sell** the same way.
 4. Review **Positions** and **Fill history**. A sale is limited to holdings. A large position may require several sales. A market switch does not sell it.
 
