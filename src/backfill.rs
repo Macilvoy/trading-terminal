@@ -234,6 +234,7 @@ mod tests{
         let dt=60_000;let mut m=market(&[dt,dt*2,dt*6,dt*7]);
         queue(&mut m,history::MAX_HISTORY,true).unwrap();
         assert_eq!(plan(&m),Some(Plan{start:3*dt,end:6*dt-1,count:3}));
+        assert_eq!(m.research_history().len(),2);
         let latest=page(&m,None,None).unwrap();assert_eq!(latest.bars.len(),2);assert!(latest.has_older&&latest.gap_before);
         let older=page(&m,Some(6*dt),None).unwrap();assert_eq!(older.bars.len(),2);assert!(older.gap_after&&older.has_newer);
         let newer=page(&m,None,Some(2*dt)).unwrap();assert_eq!(newer.bars[0].time,6*dt);
@@ -251,6 +252,32 @@ mod tests{
             assert!(parse_page(bad,p,dt,4*dt).is_err());
         }
         assert!(parse_page(vec![row(2*dt,dt)],p,dt,2*dt+10).is_err());
+    }
+    #[tokio::test]
+    async fn local_throttle_sets_shared_cooldown_and_cancel_fences_old_job(){
+        let dt=60_000;
+        let mut engine=crate::Engine::new(Selection::default(),Account::default(),Account::default());
+        engine.market=market(&[dt*5000,dt*5001]);
+        queue(&mut engine.market,10_000,false).unwrap();
+        let p=plan(&engine.market).unwrap();
+        assert_eq!(p.count,PAGE);assert_eq!(p.start,dt*4000);
+        let job=Job{generation:1,id:engine.market.history_job_id,selection:engine.market.selection.clone(),automatic:false};
+        let shared=Arc::new(std::sync::Mutex::new(engine));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest=format!("http://{}",listener.local_addr().unwrap());
+        let router=Router::new().route("/api/v3/klines",get(||async{
+            (axum::http::StatusCode::TOO_MANY_REQUESTS,[("retry-after","1")],"throttled")
+        }));
+        let server=tokio::spawn(async move{axum::serve(listener,router).await.unwrap();});
+        let message=fetch(&shared,&reqwest::Client::new(),&rest,&job.selection,p).await.unwrap_err();
+        assert!(message.contains("60s cooldown"));
+        let mut e=shared.lock().unwrap();
+        assert!(e.rest_retry_until.unwrap().saturating_duration_since(std::time::Instant::now())>Duration::from_secs(58));
+        assert!(cancel(&mut e.market));
+        assert!(!job.current(&e.market));
+        queue(&mut e.market,25_000,false).unwrap();
+        assert!(!job.current(&e.market));
+        server.abort();
     }
     #[tokio::test]
     async fn local_http_gap_repair_merges_and_persists_with_generation_fence(){

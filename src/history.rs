@@ -36,16 +36,22 @@ impl HistoryCache {
         let writer=tokio::spawn(async move {
             while let Some((selection,bars))=rx.recv().await {
                 let mut batch=BTreeMap::new();
-                batch.insert((selection.symbol.clone(),selection.interval.clone()),(selection,bars));
-                // Keep latest snapshot of each key when download pages outrun disk.
+                batch.insert((selection.symbol.clone(),selection.interval.clone()),(selection,vec![bars]));
+                // Preserve all accepted observations if a market was reselected
+                // before an earlier queued download reached disk.
                 for _ in 0..15 {
                     let Ok((selection,bars))=rx.try_recv() else{break};
-                    batch.insert((selection.symbol.clone(),selection.interval.clone()),(selection,bars));
+                    batch.entry((selection.symbol.clone(),selection.interval.clone()))
+                        .or_insert_with(||(selection,vec![])).1.push(bars);
                 }
                 let dir=writer_dir.clone();
                 let result=tokio::task::spawn_blocking(move||{
-                    for (_, (selection,bars)) in batch {
-                        if let Err(e)=save(&dir,&selection,&bars){eprintln!("Candle cache: {e}");}
+                    for (_, (selection,snapshots)) in batch {
+                        let dt=interval_ms(&selection.interval);
+                        let now=now_ms();
+                        let mut merged=Vec::new();
+                        for bars in snapshots{merged=merge_bounded(&merged,&bars,dt,now);}
+                        if let Err(e)=save(&dir,&selection,&merged){eprintln!("Candle cache: {e}");}
                     }
                 }).await;
                 if let Err(e)=result {eprintln!("Candle cache worker: {e}");}
@@ -136,6 +142,20 @@ mod tests {
         assert!(future.is_empty());
         let large:Vec<_>=(0..MAX_HISTORY+10).map(|i|bar(i as u64*dt,1.)).collect();
         assert_eq!(merge_bounded(&[],&large,dt,(MAX_HISTORY as u64+10)*dt).len(),MAX_HISTORY);
+    }
+    #[tokio::test]
+    async fn coalesced_checkpoints_preserve_accepted_older_pages_after_reselection(){
+        let dir=std::env::temp_dir().join(format!("terminal-history-batch-{}-{}",std::process::id(),now_ms()));
+        let sel=Selection{interval:"1m".into(),..Default::default()};
+        let (cache,writer)=HistoryCache::start(&dir);
+        cache.enqueue(&sel,Arc::new(vec![bar(0,1.),bar(60_000,1.)]));
+        cache.enqueue(&sel,Arc::new(vec![bar(60_000,2.),bar(240_000,2.)]));
+        drop(cache);writer.await.unwrap();
+        let saved=read(&dir.join("history-v1"),&sel);
+        assert_eq!(saved.len(),3);
+        assert_eq!(saved[0].time,0);
+        assert_eq!(saved[1].close,2.);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn storage_isolated_and_repairs_overlap_on_reload(){
