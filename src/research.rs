@@ -92,7 +92,7 @@ fn signals(bars:&[&Candle],rules:&Rules)->Vec<Signal> {
     }
 }
 pub fn latest_signal(candles:&[Candle],rules:&Rules)->Signal {
-    let bars:Vec<_>=candles.iter().filter(|c|c.closed).collect();
+    let bars:Vec<_>=candles[candles.len().saturating_sub(10_000)..].iter().filter(|c|c.closed).collect();
     if rules.validate().is_err() || bars.len()<rules.warmup() {return Signal::Hold;}
     signals(&bars,rules).last().copied().unwrap_or(Signal::Hold)
 }

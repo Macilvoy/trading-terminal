@@ -56,6 +56,13 @@ def check(proc):
     market = state["market"]
     assert len(market["candles"]) == 1000
     gen = market["generation"]
+    archive = api(f"history/page?generation={gen}")
+    assert 1 <= len(archive["bars"]) <= 1000
+    assert all(c["closed"] for c in archive["bars"])
+    assert archive["selection"]["source"] == "demo"
+    assert market["history_total"] == market["research_bars"]
+    api(f"history/page?generation={gen-1}", expected=400)
+    api("history/start", {"generation":gen,"target":10000}, 400)
     query = f"state?generation={gen}&revision={market['history_revision']}&fill=0"
     update = api(query)
     assert update["same_fills"]
@@ -89,6 +96,8 @@ def check(proc):
     api("paper/orders", dict(sell, quantity=sell_size, use_max=True))
     research = dict(rules, capital=10000, fee_bps=10, slippage_bps=5)
     assert api("backtest", research)["bars"] >= 960
+    assert 100 <= api("backtest", dict(research, lookback_bars=150))["bars"] <= 150
+    api("backtest", dict(research, lookback_bars=50001), 400)
     assert api("optimize", research)["holdout_bars"] >= 290
     # Crossing limit executes at visible asks, not at the submitted worse limit.
     best = Decimal(api("state")["market"]["book"]["asks"][0]["price"])

@@ -3,26 +3,24 @@ use crate::market::{Candle,Selection,Source,interval_ms,now_ms};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::Arc};
 use tokio::sync::mpsc;
 
-pub const MAX_HISTORY:usize=10_000;
+pub const MAX_HISTORY:usize=50_000;
 const MAX_FILES:usize=32;
-const MAX_BYTES:u64=4*1024*1024;
+const MAX_BYTES:u64=16*1024*1024;
 
-// The latest continuous closed segment only. REST/WS corrections win on overlap.
-// Missing bars are never interpolated. Old disjoint segments are not backtested.
-pub fn merge_recent(old:&[Candle],new:&[Candle],dt:u64,now:u64)->Vec<Candle>{
+// Retain valid, ordered closed observations even across holes. Exchange
+// corrections win on overlap; the newest bounded segment takes precedence.
+pub fn merge_bounded(old:&[Candle],new:&[Candle],dt:u64,now:u64)->Vec<Candle>{
     let mut by_time=BTreeMap::new();
     for c in old.iter().chain(new) {
         if c.closed && c.valid() && c.time%dt==0 && c.time.checked_add(dt).is_some_and(|end|end<=now) {
             by_time.insert(c.time,*c);
         }
     }
-    let mut result=Vec::new();
-    for (_,c) in by_time.into_iter().rev().take(MAX_HISTORY) {
-        if result.last().is_some_and(|last:&Candle| c.time.checked_add(dt)!=Some(last.time)){break;}
-        result.push(c);
-    }
-    result.reverse();
-    result
+    let mut result:Vec<_>=by_time.into_values().rev().take(MAX_HISTORY).collect();
+    result.reverse();result
+}
+pub fn continuous_start(bars:&[Candle],dt:u64)->usize {
+    bars.windows(2).rposition(|w|w[0].time.checked_add(dt)!=Some(w[1].time)).map_or(0,|i|i+1)
 }
 
 #[derive(Clone)]
@@ -37,13 +35,20 @@ impl HistoryCache {
         let writer_dir=dir.clone();
         let writer=tokio::spawn(async move {
             while let Some((selection,bars))=rx.recv().await {
-                let dir=writer_dir.clone();
-                let result=tokio::task::spawn_blocking(move||save(&dir,&selection,&bars)).await;
-                match result {
-                    Ok(Ok(()))=>{},
-                    Ok(Err(e))=>eprintln!("Candle cache: {e}"),
-                    Err(e)=>eprintln!("Candle cache worker: {e}"),
+                let mut batch=BTreeMap::new();
+                batch.insert((selection.symbol.clone(),selection.interval.clone()),(selection,bars));
+                // Keep latest snapshot of each key when download pages outrun disk.
+                for _ in 0..15 {
+                    let Ok((selection,bars))=rx.try_recv() else{break};
+                    batch.insert((selection.symbol.clone(),selection.interval.clone()),(selection,bars));
                 }
+                let dir=writer_dir.clone();
+                let result=tokio::task::spawn_blocking(move||{
+                    for (_, (selection,bars)) in batch {
+                        if let Err(e)=save(&dir,&selection,&bars){eprintln!("Candle cache: {e}");}
+                    }
+                }).await;
+                if let Err(e)=result {eprintln!("Candle cache worker: {e}");}
             }
         });
         (Self{dir,tx},writer)
@@ -51,6 +56,9 @@ impl HistoryCache {
     pub async fn load(&self,sel:&Selection)->Vec<Candle>{
         let (dir,sel)=(self.dir.clone(),sel.clone());
         tokio::task::spawn_blocking(move||read(&dir,&sel)).await.unwrap_or_default()
+    }
+    pub async fn reserve(&self)->Result<mpsc::Permit<'_,(Selection,Arc<Vec<Candle>>)>,String>{
+        self.tx.reserve().await.map_err(|_|"Historical cache writer stopped".into())
     }
     pub fn enqueue(&self,sel:&Selection,bars:Arc<Vec<Candle>>){
         if bars.is_empty() || sel.source!=Source::Binance {return;}
@@ -70,11 +78,11 @@ fn read(dir:&Path,sel:&Selection)->Vec<Candle>{
     let mut bytes=Vec::new();
     if file.take(MAX_BYTES+1).read_to_end(&mut bytes).is_err() || bytes.len() as u64>MAX_BYTES {return vec![];}
     let Ok(bars)=serde_json::from_slice::<Vec<Candle>>(&bytes) else{return vec![];};
-    merge_recent(&[],&bars,interval_ms(&sel.interval),now_ms())
+    merge_bounded(&[],&bars,interval_ms(&sel.interval),now_ms())
 }
 fn save(dir:&Path,sel:&Selection,bars:&[Candle])->Result<(),String>{
     let Some(file)=path(dir,sel) else{return Err("Invalid cache key".into());};
-    let bars=merge_recent(&read(dir,sel),bars,interval_ms(&sel.interval),now_ms());
+    let bars=merge_bounded(&read(dir,sel),bars,interval_ms(&sel.interval),now_ms());
     if bars.is_empty(){return Ok(());}
     fs::create_dir_all(dir).map_err(|e|e.to_string())?;
     let temp=file.with_extension("tmp");
@@ -117,16 +125,17 @@ mod tests {
         let dt=60_000;
         let old=vec![bar(0,1.),bar(dt,1.),bar(dt*2,1.)];
         let new=vec![bar(dt,2.),bar(dt*2,2.),bar(dt*3,2.)];
-        let merged=merge_recent(&old,&new,dt,dt*4);
+        let merged=merge_bounded(&old,&new,dt,dt*4);
         assert_eq!(merged.len(),4);
         assert_eq!(merged[1].close,2.);
-        let gap=merge_recent(&merged,&[bar(dt*5,1.),bar(dt*6,1.)],dt,dt*7);
-        assert_eq!(gap.len(),2);
-        assert_eq!(gap[0].time,dt*5);
-        let future=merge_recent(&[],&[bar(dt*7,1.),Candle{closed:false,..bar(dt*6,1.)}],dt,dt*7);
+        let gap=merge_bounded(&merged,&[bar(dt*5,1.),bar(dt*6,1.)],dt,dt*7);
+        assert_eq!(gap.len(),6);
+        assert_eq!(&gap[continuous_start(&gap,dt)..],&[bar(dt*5,1.),bar(dt*6,1.)]);
+        assert_eq!(gap[0].time,0);
+        let future=merge_bounded(&[],&[bar(dt*7,1.),Candle{closed:false,..bar(dt*6,1.)}],dt,dt*7);
         assert!(future.is_empty());
         let large:Vec<_>=(0..MAX_HISTORY+10).map(|i|bar(i as u64*dt,1.)).collect();
-        assert_eq!(merge_recent(&[],&large,dt,(MAX_HISTORY as u64+10)*dt).len(),MAX_HISTORY);
+        assert_eq!(merge_bounded(&[],&large,dt,(MAX_HISTORY as u64+10)*dt).len(),MAX_HISTORY);
     }
     #[test]
     fn storage_isolated_and_repairs_overlap_on_reload(){
@@ -137,6 +146,12 @@ mod tests {
         let cached=read(&dir,&sel);
         assert_eq!(cached.len(),3);
         assert_eq!(cached[1].close,2.);
+        save(&dir,&sel,&[bar(240_000,1.)]).unwrap();
+        let gapped=read(&dir,&sel);
+        assert_eq!(gapped.len(),4);
+        assert_eq!(continuous_start(&gapped,60_000),3);
+        save(&dir,&sel,&[bar(180_000,1.)]).unwrap();
+        assert_eq!(continuous_start(&read(&dir,&sel),60_000),0);
         assert!(read(&dir,&Selection{source:Source::Demo,..sel.clone()}).is_empty());
         assert!(read(&dir,&Selection{symbol:"ETHUSDT".into(),..sel.clone()}).is_empty());
         fs::write(path(&dir,&sel).unwrap(),"broken JSON").unwrap();

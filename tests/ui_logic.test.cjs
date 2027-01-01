@@ -298,3 +298,40 @@ test('a shared-engine source change immediately invalidates portfolio history',a
  assert.equal(e.performanceSamples.textContent,'0 / 0');
  assert.equal(e.performanceEmpty.hidden,false);
 });
+
+test('history download and cancel are generation scoped, with explicit research lookback',async()=>{
+ const {elements:e,run,queues,calls}=setup();
+ run("state.market.history_total=2000;state.market.research_bars=1000;render()");
+ assert.match(e.historyCoverage.textContent,/1,000 continuous \/ 2,000 cached/);
+ e.historyTarget.value='25000';
+ queues.push({body:{phase:'queued',message:'Queued',pages:0,received:0}});
+ await e.historyDownload.listeners.click();
+ assert.deepEqual(JSON.parse(calls.at(-1).options.body),{generation:1,target:25000});
+ assert.equal(e.historyCancel.disabled,false);
+ queues.push({body:{phase:'cancelled',message:'Cancelled',pages:0,received:0}});
+ await e.historyCancel.listeners.click();
+ assert.equal(calls.at(-1).url,'/api/history/cancel');
+ assert.equal(e.historyCancel.disabled,true);
+ e.researchLookback.value='5000';assert.equal(run('researchParams().lookback_bars'),5000);
+ run("state.market.selection.source='demo';render()");
+ assert.equal(e.historyDownload.disabled,true);
+});
+
+test('archive pages are read only and late responses cannot replace the live chart',async()=>{
+ const {elements:e,run,queues,calls}=setup();
+ const m=fixture().market,bars=m.candles.filter(c=>c.closed).slice(-100);
+ const page={generation:1,selection:m.selection,bars,has_older:true,has_newer:false,gap_before:true,gap_after:false};
+ queues.push({body:page});await run('loadArchive()');
+ assert.equal(e.historyToggle['aria-pressed'],'true');
+ assert.equal(e.submitOrder.disabled,true);
+ assert.equal(e.archiveOlder.disabled,false);
+ assert.match(e.archiveLabel.textContent,/gap beside this segment/);
+ queues.push({body:{...page,bars:m.candles.slice(0,100),has_older:false,has_newer:true}});
+ await run("loadArchive('older')");
+ assert.equal(calls.at(-1).url,'/api/history/page?generation=1&before='+bars[0].time);
+ assert.equal(e.archiveNewer.disabled,false);
+ e.archiveLive.listeners.click();
+ assert.equal(e.submitOrder.disabled,false);assert.equal(e.archiveTools.hidden,true);
+ queues.push({body:page});const pending=run('loadArchive()');run('exitArchive()');await pending;
+ assert.equal(run('archivePage'),null);
+});

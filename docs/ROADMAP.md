@@ -19,8 +19,8 @@
 ## Data fidelity — instrument rules and closed history
 
 - Public spot exchangeInfo status, quantity increments and bounds, applicable notional filters, shared manual/automation validation and server-side percentage sizing.
-- Local cache of up to 10,000 contiguous closed public candles per market/interval, 32 recently written keys, and merge of the latest 1,000 REST candles on reconnect.
-- Reject missing/invalid instrument metadata and resynchronize on candle gaps; research never bridges missing candles. Longer historical backfill remains pending.
+- Local cache of closed public candles per market/interval, 32 recently written keys, and merge of the latest 1,000 REST candles on reconnect. Expanded retention described below.
+- Reject missing/invalid instrument metadata and resynchronize on candle gaps; research never bridges missing candles.
 
 ## Paper execution — resting limit orders
 
@@ -45,16 +45,22 @@
 - Bounded source-separated 10-second equity observations for two hours, compacted to five-minute observations for up to 30 days, with atomic checkpoints, explicit gaps and incomplete-mark coverage.
 - Selected-period sampled return/drawdown, 1h/24h/7d/30d ranges, and CSV export of retained observations.
 
+## Extended historical research
+
+- Up to 50,000 confirmed public candles per market/interval, retaining older disconnected segments; automatic bounded cached gap repair on reconnect.
+- On-demand 10k/25k/50k historical downloads with progress, cancellation, rate-limit cooldown and generation fencing.
+- Read-only archive pages with gap markers and latest/older/newer navigation; research lookback controls on the newest continuous segment.
+
 ## Next — data fidelity and reliability
 
-- Validate sustained feed load and repair gaps beyond the recent REST window.
+- Validate sustained live feed load, backfill while connected, and target-PC latency.
 - Add a configurable watchlist, paper balance settings and ledger backup/recovery.
 - Measure release builds with realistic traffic. Separate feed parse, lock wait, strategy processing, persistence and screen-update timing.
 
 ## Later — analysis and simulation
 
 - Configurable indicator periods, saved chart layouts, annotations, price alerts and multiple panes.
-- Longer local history with reproducible datasets and walk-forward experiments.
+- Reproducible research datasets and walk-forward experiments.
 - More realistic passive liquidity/queue assumptions, conditional buy entries and linked orders.
 - Optional local research assistance outside the trading loop.
 

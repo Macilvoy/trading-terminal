@@ -85,6 +85,19 @@ pub struct Market {
     #[serde(skip)]
     pub archive: Arc<Vec<Candle>>,
     pub research_bars: usize,
+    pub history_total:usize,
+    pub research_start:Option<u64>,
+    pub history_oldest:Option<u64>,
+    pub history_latest:Option<u64>,
+    #[serde(skip)]
+    pub archive_start:usize,
+    #[serde(skip)]
+    pub history_seed:u64,
+    #[serde(skip)]
+    pub auto_repaired_seed:u64,
+    #[serde(skip)]
+    pub history_job_id:u64,
+    pub history_job:crate::backfill::Progress,
     pub history_revision: u64,
     pub book: Book,
     pub trades: Vec<Trade>,
@@ -102,16 +115,24 @@ pub struct Market {
 impl Market {
     pub fn new(selection: Selection, generation: u64) -> Self {
         let instrument=(selection.source==Source::Demo).then(InstrumentRules::demo);
-        Self { selection, generation, instrument, archive:Arc::new(vec![]), research_bars:0, history_revision: 0, candles: vec![], book: Book::default(), trades: vec![],
+        Self { selection, generation, instrument, archive:Arc::new(vec![]), research_bars:0, history_total:0,research_start:None,history_oldest:None,history_latest:None,
+            archive_start:0,history_seed:0,auto_repaired_seed:0,history_job_id:0,history_job:Default::default(),history_revision: 0, candles: vec![], book: Book::default(), trades: vec![],
             status: "connecting", detail: "Starting market feed".into(), local_us: 0,
             last_update_ms: None, last_book: None, last_book_id: None, last_book_ms:None }
     }
     pub fn research_history(&self)->&[Candle] {
-        match self.selection.source {Source::Demo=>&self.candles,Source::Binance=>&self.archive}
+        match self.selection.source {Source::Demo=>&self.candles,Source::Binance=>&self.archive[self.archive_start..]}
     }
-    fn seed_archive(&mut self,cached:&[Candle],candles:&[Candle]){
-        self.archive=Arc::new(history::merge_recent(cached,candles,interval_ms(&self.selection.interval),now_ms()));
-        self.research_bars=self.archive.len();
+    pub(crate) fn install_archive(&mut self,bars:Arc<Vec<Candle>>,start:usize){
+        self.archive=bars;self.archive_start=start;
+        self.refresh_archive_summary();
+    }
+    fn refresh_archive_summary(&mut self){
+        self.history_total=self.archive.len();
+        self.research_bars=self.archive.len().saturating_sub(self.archive_start);
+        self.research_start=self.archive.get(self.archive_start).map(|b|b.time);
+        self.history_oldest=self.archive.first().map(|b|b.time);
+        self.history_latest=self.archive.last().map(|b|b.time);
     }
     fn archive_candle(&mut self,c:Candle)->bool{
         if !c.closed || !c.valid() || self.archive.last()==Some(&c){return false;}
@@ -126,11 +147,11 @@ impl Market {
                 if self.archive.last().is_some_and(|last|last.time.checked_add(dt)!=Some(c.time)){return false;}
                 let bars=Arc::make_mut(&mut self.archive);
                 bars.push(c);
-                if bars.len()>history::MAX_HISTORY {bars.remove(0);}
+                if bars.len()>history::MAX_HISTORY {bars.remove(0);self.archive_start=self.archive_start.saturating_sub(1);}
             }
             Err(_) => return false, // A late candle outside the current contiguous run.
         }
-        self.research_bars=self.archive.len();
+        self.refresh_archive_summary();
         true
     }
     pub fn fresh(&self) -> bool {
@@ -157,7 +178,7 @@ impl Market {
         self.history_revision += 1;
     }
     fn insert_candle(&mut self, c: Candle) {
-        if !c.valid() { return; }
+        if !c.valid() || self.candles.first().is_some_and(|first|c.time<first.time) { return; }
         if self.candles.last().map(|x| x.time) != Some(c.time) {
             self.history_revision += 1;
         }
@@ -212,14 +233,14 @@ pub(crate) fn update(shared: &Shared, generation: u64, f: impl FnOnce(&mut Marke
         e.account_mut(source).mark_at(&symbol,mark,observed);
     }
 }
-async fn wait_public_rest(shared:&Shared) {
+pub(crate) async fn wait_public_rest(shared:&Shared) {
     loop {
         let until=shared.lock().expect("engine lock").rest_retry_until;
         let Some(delay)=until.and_then(|t|t.checked_duration_since(Instant::now())) else{return};
         sleep(delay).await;
     }
 }
-fn public_cooldown(shared:&Shared,delay:Duration){
+pub(crate) fn public_cooldown(shared:&Shared,delay:Duration){
     let mut e=shared.lock().expect("engine lock");
     if let Some(until)=Instant::now().checked_add(delay) {
         e.rest_retry_until=Some(e.rest_retry_until.map_or(until,|old|old.max(until)));
@@ -312,7 +333,7 @@ fn decimal(v: &Value) -> Option<Decimal> { Decimal::from_str(v.as_str()?).ok() }
 fn levels(v: &Value) -> Option<Vec<Level>> {
     v.as_array()?.iter().take(20).map(|row| Some(Level { price:decimal(row.get(0)?)?, quantity:decimal(row.get(1)?)? })).collect()
 }
-fn rest_candle(v: &Value, now: u64) -> Option<Candle> {
+pub(crate) fn rest_candle(v: &Value, now: u64) -> Option<Candle> {
     let c = Candle { time:v.get(0)?.as_u64()?, open:number(v.get(1)?)?, high:number(v.get(2)?)?,
         low:number(v.get(3)?)?, close:number(v.get(4)?)?, volume:number(v.get(5)?)?, closed:v.get(6)?.as_u64()? < now };
     c.valid().then_some(c)
@@ -404,18 +425,44 @@ async fn binance_session_inner(shared: &Shared, sel: &Selection, generation: u64
         .json::<Vec<Value>>().await.map_err(|e| format!("History response: {e}"))?;
     let now = now_ms();
     let mut candles: Vec<Candle> = history.iter().filter_map(|v| rest_candle(v, now)).collect();
-    if candles.is_empty() { return Err("No valid historical candles".into()); }
+    let dt=interval_ms(&sel.interval);
+    if candles.is_empty() || history.len()!=candles.len() || candles.len()>MAX_CANDLES ||
+        candles.iter().zip(&history).any(|(c,row)|c.time%dt!=0 || c.time>now ||
+            c.time.checked_add(dt).and_then(|end|end.checked_sub(1))!=row.get(6).and_then(Value::as_u64)) ||
+        candles.windows(2).any(|w|w[0].time>=w[1].time) { return Err("Invalid historical candle sequence".into()); }
     // Conservatively exclude the most recent REST bar from research until WS confirms closure.
     if let Some(last) = candles.last_mut() { last.closed = false; }
-    let cached=match cache {Some(cache)=>cache.load(sel).await,None=>vec![]};
-    update(shared, generation, |m| {
-        // Include the previous in-memory segment even if its checkpoint has not finished.
-        let prior=history::merge_recent(&cached,&m.archive,interval_ms(&sel.interval),now);
-        m.seed_archive(&prior,&candles);
-        m.load_history(candles);
-        m.trades.clear();
+    let cached=Arc::new(match cache {Some(cache)=>cache.load(sel).await,None=>vec![]});
+    // Keep chart/REST reseeds independent of historical download work. Build the
+    // potentially large archive outside the market lock, then compare-and-swap
+    // against the immutable archive pointer (including concurrent closed bars).
+    let rest_bars=Arc::new(candles);
+    let dt=interval_ms(&sel.interval);
+    loop {
+        let prior={
+            let e=shared.lock().expect("engine lock");
+            if e.market.generation!=generation{return Err("Selection changed".into());}
+            e.market.archive.clone()
+        };
+        let (before,downloaded,recent)=(prior.clone(),cached.clone(),rest_bars.clone());
+        let (bars,start)=tokio::task::spawn_blocking(move||{
+            let old=history::merge_bounded(&downloaded,&before,dt,now);
+            let combined=history::merge_bounded(&old,&recent,dt,now);
+            let start=history::continuous_start(&combined,dt);(Arc::new(combined),start)
+        }).await.map_err(|e|format!("History merge: {e}"))?;
+        let mut e=shared.lock().expect("engine lock");
+        let m=&mut e.market;
+        if m.generation!=generation{return Err("Selection changed".into());}
+        if !Arc::ptr_eq(&m.archive,&prior){continue;}
+        m.install_archive(bars,start);
+        // Chart displays only the newest contiguous REST segment. The full
+        // downloaded archive is served through bounded historical pages.
+        let chart_start=history::continuous_start(&rest_bars,dt);
+        m.load_history(rest_bars[chart_start..].to_vec());
+        m.history_seed+=1;m.trades.clear();
         if let Some(cache)=cache {cache.enqueue(sel,m.archive.clone());}
-    });
+        break;
+    }
     }
     let symbol = sel.symbol.to_ascii_lowercase();
     let url = if depth_only {format!("{websocket}/stream?streams={symbol}@depth@100ms")}

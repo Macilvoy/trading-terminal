@@ -6,6 +6,7 @@ mod market;
 mod background;
 mod instrument;
 mod history;
+mod backfill;
 mod depth;
 mod paper;
 mod portfolio;
@@ -95,7 +96,13 @@ async fn snapshot(State(app):State<App>, Query(cursor):Query<Cursor>)->Json<Valu
         let tail = same && cursor.revision == Some(e.market.history_revision) && !e.market.candles.is_empty();
         let same_fills = same && cursor.fill == Some(a.fill_id());
         let mut m = e.market.clone();
-        if m.selection.source==Source::Demo {m.research_bars=m.candles.iter().filter(|c|c.closed).count();}
+        if m.selection.source==Source::Demo {
+            m.research_bars=m.candles.iter().filter(|c|c.closed).count();
+            m.history_total=m.research_bars;
+            m.history_oldest=m.candles.iter().find(|c|c.closed).map(|c|c.time);
+            m.research_start=m.history_oldest;
+            m.history_latest=m.candles.iter().rev().find(|c|c.closed).map(|c|c.time);
+        }
         if tail { m.candles = vec![*m.candles.last().unwrap()]; }
         (m, a.snapshot(!same_fills), e.automation.clone(), tail, same_fills, a.fill_id(),e.paper_error.clone(),e.tracking())
     };
@@ -321,21 +328,50 @@ async fn resting_loop(app:App){
     }
 }
 #[derive(Deserialize)]
-struct Backtest { generation:u64, #[serde(flatten)] rules:research::Rules, #[serde(flatten)] assumptions:research::Assumptions }
-fn research_candles(app:&App,generation:u64)->Result<Vec<market::Candle>,ApiError>{
+struct Backtest { generation:u64, #[serde(default)] lookback_bars:Option<usize>, #[serde(flatten)] rules:research::Rules, #[serde(flatten)] assumptions:research::Assumptions }
+fn research_candles(app:&App,generation:u64,lookback:Option<usize>)->Result<Vec<market::Candle>,ApiError>{
+    if lookback.is_some_and(|n|n==0||n>history::MAX_HISTORY){return Err(err("Invalid historical lookback"));}
+    let (bars,start)={
+        let e=app.engine.lock().expect("engine lock");
+        if e.market.generation!=generation{return Err(err("Selection changed; run again"));}
+        if e.market.selection.source==Source::Demo{(Arc::new(e.market.candles.iter().copied().filter(|c|c.closed).collect()),0)}
+        else{(e.market.archive.clone(),e.market.archive_start)}
+    };
+    let start=start.max(bars.len().saturating_sub(lookback.unwrap_or(history::MAX_HISTORY)));
+    Ok(bars[start..].to_vec())
+}
+#[derive(Deserialize)]
+struct HistoryRequest{generation:u64,target:usize}
+#[derive(Deserialize)]
+struct HistoryCancel{generation:u64}
+#[derive(Deserialize)]
+struct HistoryQuery{generation:u64,before:Option<u64>,after:Option<u64>}
+async fn history_start(State(app):State<App>,headers:HeaderMap,Json(req):Json<HistoryRequest>)->Result<Json<backfill::Progress>,ApiError>{
+    guard(&headers)?;let mut e=app.engine.lock().expect("engine lock");
+    if e.market.generation!=req.generation{return Err(err("Selection changed; review history request"));}
+    backfill::queue(&mut e.market,req.target,false).map_err(err)?;
+    Ok(Json(e.market.history_job.clone()))
+}
+async fn history_cancel(State(app):State<App>,headers:HeaderMap,Json(req):Json<HistoryCancel>)->Result<Json<backfill::Progress>,ApiError>{
+    guard(&headers)?;let mut e=app.engine.lock().expect("engine lock");
+    if e.market.generation!=req.generation{return Err(err("Selection changed; review history request"));}
+    if !backfill::cancel(&mut e.market){return Err(err("No active history download"));}
+    Ok(Json(e.market.history_job.clone()))
+}
+async fn history_page(State(app):State<App>,Query(q):Query<HistoryQuery>)->Result<Json<backfill::ArchivePage>,ApiError>{
     let e=app.engine.lock().expect("engine lock");
-    if e.market.generation!=generation{return Err(err("Selection changed; run again"));}
-    Ok(e.market.research_history().to_vec())
+    if e.market.generation!=q.generation{return Err(err("Selection changed; reopen historical chart"));}
+    Ok(Json(backfill::page(&e.market,q.before,q.after).map_err(err)?))
 }
 async fn backtest(State(app):State<App>,headers:HeaderMap,Json(req):Json<Backtest>)->Result<Json<research::Report>,ApiError>{
     guard(&headers)?;
-    let candles=research_candles(&app,req.generation)?;
+    let candles=research_candles(&app,req.generation,req.lookback_bars)?;
     let report=tokio::task::spawn_blocking(move||research::run_backtest(&candles,&req.rules,&req.assumptions)).await.map_err(|e|err(e.to_string()))?.map_err(err)?;
     Ok(Json(report))
 }
 async fn optimize(State(app):State<App>,headers:HeaderMap,Json(req):Json<Backtest>)->Result<Json<research::Optimization>,ApiError>{
     guard(&headers)?;
-    let candles=research_candles(&app,req.generation)?;
+    let candles=research_candles(&app,req.generation,req.lookback_bars)?;
     let result=tokio::task::spawn_blocking(move||research::optimize(&candles,&req.rules,&req.assumptions)).await.map_err(|e|err(e.to_string()))?.map_err(err)?;
     Ok(Json(result))
 }
@@ -352,7 +388,7 @@ async fn start_automation(State(app):State<App>,headers:HeaderMap,Json(req):Json
     if !e.market.fresh()||e.market.generation!=req.generation{return Err(err("Choose a connected market"));}
     if e.account(e.market.selection.source).has_open_orders(){return Err(err("Cancel open paper orders before starting automation"));}
     if e.account(e.market.selection.source).quantity(&e.market.selection.symbol)>Decimal::ZERO{return Err(err("Close the current market's manual paper position before starting automation"));}
-    let closed=e.market.research_history().iter().filter(|c|c.closed).count();
+    let closed=if e.market.selection.source==Source::Binance{e.market.research_bars}else{e.market.research_history().iter().filter(|c|c.closed).count()};
     if closed<req.rules.warmup(){return Err(err("Not enough closed candles"));}
     let last=e.market.research_history().iter().rev().find(|c|c.closed).map(|c|c.time);
     let baseline = e.account(e.market.selection.source).session_value(&e.market.selection.symbol);
@@ -379,7 +415,7 @@ async fn automation_loop(app:App){
             if e.automation.check_loss(value) {continue;}
             if e.automation.message.starts_with("Paused") { e.automation.message="Waiting for the next closed candle".into(); }
             let Some(last)=e.market.research_history().iter().rev().find(|c|c.closed).copied() else{continue};
-            if e.market.research_history().iter().filter(|c|c.closed).count()<e.automation.rules.as_ref().expect("running strategy").warmup() {
+            if (if e.market.selection.source==Source::Binance{e.market.research_bars}else{e.market.research_history().iter().filter(|c|c.closed).count()})<e.automation.rules.as_ref().expect("running strategy").warmup() {
                 e.automation.message="Paused: waiting for continuous closed-candle history".into();continue;
             }
             if e.automation.last_candle.is_some_and(|t|t>=last.time){continue;}
@@ -447,6 +483,8 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     let(config,rx)=watch::channel((selection,generation));
     let listener=tokio::net::TcpListener::bind("127.0.0.1:8765").await?;
     let (cache,history_writer)=history::HistoryCache::start(store.directory());
+    let history_client=reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build()?;
+    let backfill_task=tokio::spawn(backfill::run(engine.clone(),cache.clone(),history_client));
     let market_task=tokio::spawn(market::run(engine.clone(),rx,cache));
     let background_task=tokio::spawn(background::run(engine.clone()));
     let portfolio=portfolio::Tracker::open(store.directory());
@@ -462,6 +500,7 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/state",get(snapshot)).route("/api/select",post(select_market))
         .route("/api/paper/orders",post(paper_order)).route("/api/paper/max",post(max_order))
         .route("/api/paper/protection",post(paper_protection)).route("/api/paper/limit",post(paper_limit)).route("/api/paper/cancel",post(paper_cancel))
+        .route("/api/history/start",post(history_start)).route("/api/history/cancel",post(history_cancel)).route("/api/history/page",get(history_page))
         .route("/api/backtest",post(backtest)).route("/api/optimize",post(optimize))
         .route("/api/automation/start",post(start_automation)).route("/api/automation/stop",post(stop_automation))
         .route("/api/screener",get(market_screener)).route("/api/portfolio",get(equity_history))
@@ -479,8 +518,10 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     let _=portfolio_stop.send(());
     market_task.abort();
     background_task.abort();
+    backfill_task.abort();
     let _=market_task.await;
     let _=background_task.await;
+    let _=backfill_task.await;
     {let mut e=shutdown_state.engine.lock().expect("engine lock");e.background.clear();e.market.disconnect("Shutting down".into());}
     let _=history_writer.await;
     let _=portfolio_task.await;

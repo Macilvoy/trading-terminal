@@ -23,6 +23,7 @@ positions = {}
 cash = 10000
 fresh = True
 automation = {"running":False}
+history_job = {"phase":"idle","automatic":False,"pages":0,"received":0,"message":"Download older public candles on demand."}
 
 
 def snapshot():
@@ -36,7 +37,7 @@ def snapshot():
         last=close
     px = candles[-1]["close"]
     book = {k:[{"price":str(px*(1+s*.00008*i)), "quantity":str(i*0.05+0.2)} for i in range(1,21)] for k,s in [("bids",-1),("asks",1)]}
-    return {"market":{"selection":selection,"generation":generation,"candles":candles,"instrument":{"price_tick":"0.01","quantity_step":"0.00001","min_notional":"5","max_quantity":"10","max_notional":None,"limit":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"100","max_notional":None,"price_tick":"0.01"}},"research_bars":299,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
+    return {"market":{"selection":selection,"generation":generation,"candles":candles,"instrument":{"price_tick":"0.01","quantity_step":"0.00001","min_notional":"5","max_quantity":"10","max_notional":None,"limit":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"100","max_notional":None,"price_tick":"0.01"}},"research_bars":299,"history_total":2000,"history_job":history_job,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
             "automation":automation,"fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills,"open_orders":orders,"available_cash":str(cash-sum(float(o["remaining"])*float(o["price"])*1.001 for o in orders if o["side"]=="buy"))},"initial_cash":10000,"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
 
 
@@ -48,6 +49,17 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(code);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(encoded)));self.end_headers();self.wfile.write(encoded)
     def do_GET(self):
         if self.path=="/api/state":return self.respond(snapshot())
+        if self.path.startswith("/api/history/page?"):
+            q=parse_qs(urlsplit(self.path).query)
+            assert int(q["generation"][0])==generation
+            bars=[c for c in snapshot()["market"]["candles"] if c["closed"]]
+            older="before" in q
+            if older:
+                before=int(q["before"][0])
+                bars=[dict(c,time=before-(100-i)*300000-600000) for i,c in enumerate(bars[:100])]
+            else:
+                bars=bars[-100:]
+            return self.respond(dict(generation=generation,selection=selection,bars=bars,has_older=not older,has_newer=older,gap_before=not older,gap_after=older))
         if self.path.startswith("/api/portfolio?"):
             q=parse_qs(urlsplit(self.path).query)
             source=q["source"][0];range_=q["range"][0]
@@ -71,6 +83,14 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path=="/api/select":
             selection=body;generation+=1
             return self.respond({"generation":generation})
+        if self.path=="/api/history/start":
+            assert body["generation"]==generation and body["target"]==25000
+            history_job.update(phase="running",message="Downloading fixture history")
+            return self.respond(history_job)
+        if self.path=="/api/history/cancel":
+            assert body["generation"]==generation
+            history_job.update(phase="cancelled",message="Cancelled; completed pages remain cached")
+            return self.respond(history_job)
         if self.path=="/api/paper/max":
             return self.respond({"quantity":str((Decimal("0.04" if body["side"]=="buy" else "0.01") * Decimal(body.get("percent", 100))/100).normalize())})
         if self.path=="/api/paper/limit":
@@ -201,6 +221,16 @@ def main():
             assert page.locator("#submitOrder").is_disabled()
             page.locator("#replayStep").click()
             page.locator("#replayToggle").click()
+            page.locator("#historyToggle").click()
+            page.wait_for_function("document.querySelector('#archiveLabel').textContent.includes('100 candles')")
+            assert not page.locator("#orderPanel").is_visible()
+            assert page.locator("#submitOrder").is_disabled()
+            assert "Archive" in page.locator("#chartLabel").inner_text()
+            page.locator("#archiveOlder").click()
+            page.wait_for_function("!document.querySelector('#archiveNewer').disabled")
+            assert "gap beside this segment" in page.locator("#archiveLabel").inner_text()
+            page.locator("#archiveLive").click()
+            assert page.locator("#orderPanel").is_visible()
             page.locator("#maxQuantity").click()
             page.wait_for_function("document.querySelector('#quantity').value==='0.04'")
             page.locator('[data-percent="25"]').click()
@@ -244,6 +274,12 @@ def main():
             page.locator("#submitOrder").click()
             page.wait_for_function("document.getElementById('orderStatus').textContent.includes('Insufficient')")
             page.locator('[data-page="research"]').click()
+            page.locator("#historyTarget").select_option("25000")
+            page.locator("#historyDownload").click()
+            page.wait_for_function("document.querySelector('#historyJobStatus').textContent.includes('Downloading fixture')")
+            page.locator("#historyCancel").click()
+            page.wait_for_function("document.querySelector('#historyJobStatus').textContent.includes('Cancelled')")
+            page.locator("#researchLookback").select_option("5000")
             page.locator("#runTest").click()
             page.wait_for_function("document.getElementById('researchStatus').textContent.includes('Evaluated')")
             assert "10,234.00" in page.locator("#researchMetrics").inner_text()

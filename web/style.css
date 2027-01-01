@@ -316,3 +316,19 @@ footer b{color:var(--label);margin-left:4px}
   .performance-note{padding-inline:14px}
   .performance-chart{height:260px}
 }
+
+/* Historical page navigation and bounded download controls. */
+.chart-controls{flex-wrap:wrap}
+.archive-tools{justify-content:space-between;background:#20253b;color:#c5baff}
+.archive-tools span{flex:1 1 190px}
+.archive-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.archive-actions .tool{padding:4px 8px;font-size:11px}
+.history-config{margin:12px 18px 0;padding:12px;border:1px solid var(--line);border-radius:9px;display:grid;gap:8px;background:var(--field)}
+.history-config .section-head{padding:0}
+.history-config .caption{margin:0;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
+.history-download-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:end;gap:6px}
+.history-download-row .tool{padding:8px 9px;height:36px}
+.history-download-row select{padding:7px 8px}
+#historyJobStatus{min-height:0;overflow-wrap:anywhere}
+.research-fill-summary{padding:0 18px 8px}
+@media(max-width:600px){.archive-actions{width:100%;justify-content:space-between}.archive-tools{gap:5px}.history-config{margin-inline:14px}}
