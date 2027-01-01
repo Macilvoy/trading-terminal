@@ -8,6 +8,7 @@ mod instrument;
 mod history;
 mod depth;
 mod paper;
+mod portfolio;
 mod research;
 mod storage;
 mod automation;
@@ -54,7 +55,7 @@ impl Engine {
 #[derive(Clone)]
 struct App {
     engine:Shared, config:watch::Sender<(Selection,u64)>,
-    store:storage::Store, execution:Arc<AsyncMutex<()>>,
+    store:storage::Store, execution:Arc<AsyncMutex<()>>, portfolio:portfolio::Tracker,
     screener:Arc<AsyncMutex<screener::Cache>>, client:reqwest::Client,
 }
 type ApiError=(StatusCode,Json<Value>);
@@ -101,7 +102,7 @@ async fn snapshot(State(app):State<App>, Query(cursor):Query<Cursor>)->Json<Valu
     let age=m.last_book.map(|t|t.elapsed().as_millis() as u64);
     let fresh=m.fresh();
     Json(json!({"tail":tail,"same_fills":same_fills,"fill_id":fill_id,"market":m,"fresh":fresh,"book_age_ms":age,"account":account,"automation":automation,"paper_error":paper_error,"tracking":tracking,"background_limit":background::MAX_BACKGROUND,
-        "symbols":market::SYMBOLS,"intervals":market::INTERVALS,"fee_bps":paper::FEE_BPS,"max_order_notional":paper::MAX_ORDER_NOTIONAL}))
+        "symbols":market::SYMBOLS,"intervals":market::INTERVALS,"initial_cash":paper::INITIAL_CASH,"fee_bps":paper::FEE_BPS,"max_order_notional":paper::MAX_ORDER_NOTIONAL}))
 }
 async fn select_market(State(app):State<App>,headers:HeaderMap,Json(sel):Json<Selection>)->Result<Json<Value>,ApiError> {
     guard(&headers)?;
@@ -415,6 +416,11 @@ async fn automation_loop(app:App){
         }
     }
 }
+#[derive(Deserialize)]
+struct PortfolioQuery {source:Source,range:portfolio::Range,#[serde(default)]full:bool}
+async fn equity_history(State(app):State<App>,Query(q):Query<PortfolioQuery>)->Json<portfolio::View>{
+    Json(app.portfolio.view(q.source,q.range,q.full))
+}
 async fn market_screener(State(app):State<App>)->Json<screener::View>{
     let mut cache=app.screener.lock().await;
     Json(cache.read(&app.client).await)
@@ -443,7 +449,9 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     let (cache,history_writer)=history::HistoryCache::start(store.directory());
     let market_task=tokio::spawn(market::run(engine.clone(),rx,cache));
     let background_task=tokio::spawn(background::run(engine.clone()));
-    let state=App{engine,config,store,execution:Arc::new(AsyncMutex::new(())),
+    let portfolio=portfolio::Tracker::open(store.directory());
+    let (portfolio_stop,portfolio_task)=portfolio.start(engine.clone());
+    let state=App{engine,config,store,portfolio,execution:Arc::new(AsyncMutex::new(())),
         screener:Arc::new(AsyncMutex::new(screener::Cache::default())),client:reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build()?};
     #[cfg(all(windows, feature = "desktop"))]
     let data_dir = state.store.directory().to_owned();
@@ -456,7 +464,7 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/paper/protection",post(paper_protection)).route("/api/paper/limit",post(paper_limit)).route("/api/paper/cancel",post(paper_cancel))
         .route("/api/backtest",post(backtest)).route("/api/optimize",post(optimize))
         .route("/api/automation/start",post(start_automation)).route("/api/automation/stop",post(stop_automation))
-        .route("/api/screener",get(market_screener))
+        .route("/api/screener",get(market_screener)).route("/api/portfolio",get(equity_history))
         .layer(middleware::from_fn(loopback)).with_state(state);
     println!("Trading Terminal | http://127.0.0.1:8765 | paper trading only");
     let (close, closing) = tokio::sync::oneshot::channel::<()>();
@@ -468,12 +476,14 @@ async fn run() -> Result<(),Box<dyn std::error::Error>> {
     #[cfg(not(all(windows, feature = "desktop")))]
     tokio::signal::ctrl_c().await?;
     let _ = close.send(());
+    let _=portfolio_stop.send(());
     market_task.abort();
     background_task.abort();
     let _=market_task.await;
     let _=background_task.await;
     {let mut e=shutdown_state.engine.lock().expect("engine lock");e.background.clear();e.market.disconnect("Shutting down".into());}
     let _=history_writer.await;
+    let _=portfolio_task.await;
     // Let a pending simulated fill finish its durable write before shutting down.
     {
         let _gate = shutdown_state.execution.lock().await;

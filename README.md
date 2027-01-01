@@ -48,6 +48,12 @@ These orders can observe prices and execute **only while this paper terminal is 
 
 Each account starts at 10,000 virtual USDT. The simulator uses a 0.10% fee, a 2,500 USDT per-order cap before fees, up to eight quantity decimals and the best 20 known levels per side. Automatically sized orders may shrink if the book moves, never increase above the displayed size. Editing the quantity restores exact-size behavior. Stale or invalid books disable orders. A snapshot can only be consumed once per account.
 
+## Portfolio performance
+
+Open **Portfolio** for the active paper account's equity, total return since its fixed 10,000 USDT initial balance, realized and unrealized P&L, simulated fees, cash (including reservations), and asset allocation. The history chart provides 1h, 24h, 7d and 30d ranges plus a CSV export of the retained observations in the selected range. Current equity uses last observed marks when some assets are untracked or stale; the valuation coverage label makes this explicit.
+
+The Rust process samples the active account every 10 seconds while the terminal runs, keeping detailed observations for the latest two hours, then the last actual observation per five-minute bucket up to 30 days. The separate demo and Binance equity files are checkpointed approximately every 30 seconds and on graceful shutdown. No history is invented from past trades, candles or offline prices. The chart breaks at detected gaps and labels incomplete marks; sampled return and drawdown use only fully marked retained observations, so they are not continuous-time risk measures. A crash can lose uncheckpointed equity samples without losing committed paper trades. Corrupt equity files are preserved and reported, independently of the account ledger.
+
 ## Charts and research
 
 - Scroll to zoom and drag to pan. **Draw level** places horizontal price guides. The expand button hides the book and ticket. Press Escape to leave a tool or expanded view.

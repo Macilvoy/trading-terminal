@@ -32,12 +32,18 @@
 
 - Up to eight depth-only background subscriptions in the active paper source, prioritized by open orders then held assets, with fenced promotion and cancellation.
 - Independent mark timestamps, per-symbol snapshot consumption, round-robin resting fills, shared REST cooldown and visible subscription status.
-- Queue markets beyond the cap and pause the inactive source; wider market coverage and equity-history analytics remain pending.
+- Queue markets beyond the cap and pause the inactive source; wider market coverage remains pending.
 
 ## Paper execution — protective orders
 
 - Sell-only fixed best-bid stop loss and percent trailing stop; shared reservations, quantity sizing, durable peak/trigger state, partial market-style fills and cancellation.
 - Selected and background market support, explicit stale/queued/triggered UI, no fill inference from unavailable or historical prices.
+
+## Portfolio performance
+
+- Dedicated portfolio dashboard with current account equity, P&L, lifetime return, cash and allocation by asset.
+- Bounded source-separated 10-second equity observations for two hours, compacted to five-minute observations for up to 30 days, with atomic checkpoints, explicit gaps and incomplete-mark coverage.
+- Selected-period sampled return/drawdown, 1h/24h/7d/30d ranges, and CSV export of retained observations.
 
 ## Next — data fidelity and reliability
 

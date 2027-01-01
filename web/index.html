@@ -16,6 +16,7 @@
   </div>
   <nav class="mainnav" aria-label="Workspace">
     <button class="nav active" data-page="market"><svg viewBox="0 0 24 24"><path d="M5 4v4m0 7v5M12 2v3m0 7v5m7-9v4m0 6v4"/><rect x="3" y="8" width="4" height="7"/><rect x="10" y="5" width="4" height="7"/><rect x="17" y="12" width="4" height="6"/></svg>Markets</button>
+    <button class="nav" data-page="performance"><svg viewBox="0 0 24 24"><path d="M3 20V4m0 16h18M6 15l5-5 4 3 6-8"/></svg>Portfolio</button>
     <button class="nav" data-page="screener"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M6 11l3-3 2 3 3-3"/></svg>Screener</button>
     <button class="nav" data-page="research"><svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v6L4 19q-1 2 2 2h12q3 0 2-2L14 9V3M7 14h10"/></svg>Research</button>
     <button class="nav" data-page="automation"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="4"/><path d="M12 2v4M8 11v2m8-2v2M9 16h6"/></svg>Strategies</button>
@@ -133,6 +134,37 @@
         <button type="submit" id="submitOrder" class="primary buy" disabled>Simulate buy</button>
         <div class="form-status" id="orderStatus" role="status">Awaiting fresh market data</div>
       </form>
+    </section>
+  </section>
+  <section id="performancePage" class="performance-page" hidden>
+    <section class="panel performance-overview">
+      <div class="panel-title"><h2>Portfolio overview</h2><span class="tiny" id="performanceAccount">BINANCE PAPER</span></div>
+      <div class="performance-metrics" id="performanceCurrent"><div class="empty">Waiting for account state.</div></div>
+      <p class="caption performance-note" id="performanceCoverage">Waiting for account marks.</p>
+    </section>
+    <section class="panel performance-history">
+      <div class="panel-title performance-heading"><h2>Equity history <span class="caption">USDT</span></h2>
+        <div class="performance-tools"><div class="segmented" aria-label="Equity history range">
+          <button class="tool" data-equity-range="1h" aria-pressed="false">1h</button>
+          <button class="tool active" data-equity-range="24h" aria-pressed="true">24h</button>
+          <button class="tool" data-equity-range="7d" aria-pressed="false">7d</button>
+          <button class="tool" data-equity-range="30d" aria-pressed="false">30d</button>
+        </div><button class="tool" id="exportEquity" disabled>Export CSV</button></div>
+      </div>
+      <div class="performance-metrics history-metrics">
+        <div><span>Observed return</span><strong id="performanceReturn">—</strong></div>
+        <div><span>Sampled max drawdown</span><strong id="performanceDrawdown">—</strong></div>
+        <div><span>Fully marked samples</span><strong id="performanceSamples">—</strong></div>
+      </div>
+      <div class="chart-readout" id="performanceReadout">Awaiting history</div>
+      <div class="performance-chart"><canvas id="performanceCanvas" aria-label="Sampled paper account equity over time; line gaps indicate missing or incomplete observations"></canvas><div id="performanceEmpty" class="chart-empty">No equity observations yet.</div></div>
+      <div class="chart-footer performance-legend"><span><i class="legend-dot blue"></i> Fully marked equity <i class="legend-dot amber"></i> Incomplete marks</span><span>UTC · gaps are not interpolated</span></div>
+      <p class="caption performance-note" id="performanceHistoryStatus" role="status">History starts with the first recorded observation.</p>
+    </section>
+    <section class="panel performance-holdings">
+      <div class="panel-title"><h2>Holdings &amp; allocation</h2><span class="tiny">MARK-TO-MARKET</span></div>
+      <div id="performanceAllocation" class="allocation-bar" aria-label="Estimated account allocation"></div>
+      <div id="performancePositions" class="table-wrap"></div>
     </section>
   </section>
   <section id="researchPage" class="research-grid" hidden>

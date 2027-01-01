@@ -246,3 +246,40 @@ test('sell-only protective orders share sizing and cancellation; trailing trigge
  assert.match(e.openOrders.innerHTML,/Stale · triggered/);
  run("pickOrderType('market')");assert.equal(e.buySide.disabled,false);assert.equal(e.limitPriceRow.hidden,true);
 });
+
+test('portfolio metrics and quality-aware history are independent of the chart',async()=>{
+ const {elements:e,run,queues,calls}=setup();
+ run("state.initial_cash=10000;state.account={equity:'10100',cash:'9000',available_cash:'8900',realized:'20',fees:'1',positions:{BTCUSDT:{quantity:'10',cost:'1020',mark:'110'}},fills:[]};state.tracking={BTCUSDT:{status:'live'}};page='performance';render()");
+ assert.match(e.performanceCurrent.innerHTML,/10,100.00 USDT/);
+ assert.match(e.performanceCurrent.innerHTML,/\+100.00 USDT/);
+ assert.match(e.performanceCurrent.innerHTML,/\+1.00%/);
+ assert.match(e.performanceCurrent.innerHTML,/8,900.00 USDT available/);
+ assert.match(e.performanceCoverage.textContent,/1\/1 held assets fully marked/);
+ assert.match(e.performancePositions.innerHTML,/BTCUSDT/);
+ const t=1700000000000, points=[{time:t,equity:'10000',positions:1,live_positions:1,gap_before:true},{time:t+10000,equity:'10010',positions:1,live_positions:0,gap_before:true}];
+ queues.push({body:{source:'binance',range:'24h',points,latest:points.at(-1),samples:2,complete_samples:1,period_return_pct:null,max_drawdown_pct:null,saved_at:t,first_complete_ms:t,last_complete_ms:t}});
+ await run('loadPerformance(true)');
+ assert.equal(calls.at(-1).url,'/api/portfolio?source=binance&range=24h');
+ assert.equal(e.performanceReturn.textContent,'—');assert.equal(e.performanceSamples.textContent,'1 / 2');
+ assert.match(e.performanceReadout.textContent,/Incomplete marks/);
+ assert.equal(e.exportEquity.disabled,false);
+ run("state.tracking.BTCUSDT.status='stale';renderPerformanceCurrent()");
+ assert.match(e.performanceCoverage.textContent,/equity includes stale marks/);
+});
+test('history requests are range and source fenced; empty history is not invented',async()=>{
+ const {elements:e,run,queues,calls}=setup();
+ run("page='performance'");
+ const t=1700000000000;
+ queues.push({body:{source:'binance',range:'24h',points:[{time:t,equity:'10000',positions:0,live_positions:0}],samples:1,complete_samples:1,latest:{time:t,equity:'10000',positions:0,live_positions:0}}});
+ await run('loadPerformance(true)');
+ queues.push({body:{source:'binance',range:'7d',points:[],samples:0,complete_samples:0,latest:null}});
+ run("choosePerformanceRange('7d')");
+ await new Promise(r=>setImmediate(r));
+ assert.equal(calls.at(-1).url,'/api/portfolio?source=binance&range=7d');
+ assert.equal(e.performanceEmpty.hidden,false);assert.equal(e.exportEquity.disabled,true);
+ queues.push({body:{source:'binance',range:'7d',points:[{time:t,equity:'10000',positions:0,live_positions:0}],samples:1,complete_samples:1}});
+ const pending=run('loadPerformance(true)');
+ run("selected={...selected,source:'demo'};resetPerformance()");
+ await pending;
+ assert.equal(run('performanceData'),null);assert.equal(e.performanceSamples.textContent,'—');
+});

@@ -10,6 +10,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from playwright.sync_api import sync_playwright
 
@@ -36,7 +37,7 @@ def snapshot():
     px = candles[-1]["close"]
     book = {k:[{"price":str(px*(1+s*.00008*i)), "quantity":str(i*0.05+0.2)} for i in range(1,21)] for k,s in [("bids",-1),("asks",1)]}
     return {"market":{"selection":selection,"generation":generation,"candles":candles,"instrument":{"price_tick":"0.01","quantity_step":"0.00001","min_notional":"5","max_quantity":"10","max_notional":None,"limit":{"quantity_step":"0.00001","min_notional":"5","max_quantity":"100","max_notional":None,"price_tick":"0.01"}},"research_bars":299,"book":book,"trades":[{"time":now-1000*i,"price":str(px*(1+i*.00003)),"quantity":"0.12","sell":i%2==0} for i in range(15)],"status":"ready","detail":"Mocked market for UI acceptance","local_us":44,"last_update_ms":now},
-            "automation":automation,"fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills,"open_orders":orders,"available_cash":str(cash-sum(float(o["remaining"])*float(o["price"])*1.001 for o in orders if o["side"]=="buy"))},"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
+            "automation":automation,"fresh":fresh,"book_age_ms":40,"account":{"cash":str(cash),"equity":str(cash+sum(float(p["quantity"])*float(p["mark"]) for p in positions.values())),"realized":"0","fees":"0.1","positions":positions,"fills":fills,"open_orders":orders,"available_cash":str(cash-sum(float(o["remaining"])*float(o["price"])*1.001 for o in orders if o["side"]=="buy"))},"initial_cash":10000,"fee_bps":10,"max_order_notional":2500,"symbols":[],"intervals":[]}
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -47,6 +48,17 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(code);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(encoded)));self.end_headers();self.wfile.write(encoded)
     def do_GET(self):
         if self.path=="/api/state":return self.respond(snapshot())
+        if self.path.startswith("/api/portfolio?"):
+            q=parse_qs(urlsplit(self.path).query)
+            source=q["source"][0];range_=q["range"][0]
+            now=int(time.time()*1000)
+            points=[dict(time=now-25000,equity="10000",cash="9000",fees="1",realized="0",positions=1,live_positions=1,interval_ms=10000,gap_before=True),
+                    dict(time=now-15000,equity="10020",cash="9000",fees="1",realized="0",positions=1,live_positions=1,interval_ms=10000,gap_before=False),
+                    dict(time=now-5000,equity="10010",cash="9000",fees="1",realized="0",positions=1,live_positions=0,interval_ms=10000,gap_before=True)] if source=="binance" else []
+            return self.respond(dict(source=source,range=range_,initial_cash="10000",points=points,samples=len(points),complete_samples=2 if points else 0,
+                latest=points[-1] if points else None,period_return_pct="0.2" if points else None,max_drawdown_pct="0" if points else None,
+                first_complete_ms=points[0]["time"] if points else None,last_complete_ms=points[1]["time"] if points else None,
+                saved_at=points[0]["time"] if points else None,error=None))
         if self.path=="/api/screener":
             return self.respond({"updated_ms":int(time.time()*1000),"rows":[
                 dict(symbol=s,lastPrice=str(p),highPrice=str(p*1.02),lowPrice=str(p*.99),priceChangePercent=str(i-2),quoteVolume=str(1e6/(i+1)))
@@ -251,9 +263,35 @@ def main():
             page.set_viewport_size({"width":390,"height":844})
             page.wait_for_timeout(500)
             assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth"),"mobile overflow"
+            page.set_viewport_size({"width":1366,"height":768})
+            page.locator('[data-page="performance"]').click()
+            page.wait_for_function("document.getElementById('performanceSamples').textContent==='2 / 3'")
+            assert page.locator("#performanceReturn").inner_text()=="+0.20%"
+            assert "Incomplete marks" in page.locator("#performanceReadout").inner_text()
+            assert "Estimated equity" in page.locator("#performanceCurrent").inner_text()
+            assert page.locator("#performanceCanvas").evaluate("c=>c.width>300 && c.height>200")
+            page.locator('[data-equity-range="7d"]').click()
+            page.wait_for_function("document.getElementById('performanceSamples').textContent==='2 / 3'")
+            assert page.locator('[data-equity-range="7d"]').get_attribute("aria-pressed")=="true"
+            with page.expect_download() as download:
+                page.locator("#exportEquity").click()
+            assert download.value.suggested_filename=="paper-equity-binance-7d.csv"
+            csv_text=Path(download.value.path()).read_text()
+            assert "gap_before" in csv_text and "10020" in csv_text
+            for width,height in [(1920,1080),(1366,768),(1024,768),(390,844)]:
+                page.set_viewport_size({"width":width,"height":height})
+                assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth"),(width,"portfolio")
+                for panel in ["#performancePage .performance-history","#performancePage .performance-overview","#performancePage .performance-holdings"]:
+                    assert page.locator(panel).evaluate("x=>x.scrollWidth<=x.clientWidth+1"),(width,panel)
+            page.locator("#source").select_option("demo")
+            page.wait_for_function("document.querySelector('#performanceAccount').textContent==='DEMO ACCOUNT' && document.querySelector('#performanceSamples').textContent==='0 / 0'")
+            assert page.locator("#performanceEmpty").is_visible()
+            assert page.locator("#exportEquity").is_disabled()
+            page.locator("#source").select_option("binance")
+            page.wait_for_function("document.querySelector('#performanceAccount').textContent==='BINANCE PAPER' && document.querySelector('#performanceSamples').textContent==='2 / 3'")
             assert not errors,errors
             browser.close()
     finally:server.shutdown()
-    print("UI contract: chart controls, market/timeframe/source switching, order success/error, fills, stale-feed guard, backtest success/error and mobile layout passed.")
+    print("UI contract: chart controls, market/timeframe/source switching, order success/error, fills, stale-feed guard, backtest success/error, portfolio history/ranges/export/source separation and mobile layout passed.")
 
 if __name__=="__main__":main()

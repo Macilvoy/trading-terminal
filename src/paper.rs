@@ -142,6 +142,11 @@ impl Account {
     pub fn position(&self, symbol: &str) -> Option<&Position> { self.positions.get(symbol) }
     #[cfg(test)]
     pub fn view(&self)->AccountView { self.snapshot(true) }
+    pub fn equity_point(&self,time:u64,mut live:impl FnMut(&str)->bool)->crate::portfolio::Point {
+        let equity=self.cash+self.positions.values().map(|p|p.quantity*p.mark).sum::<Decimal>();
+        let live_positions=self.positions.keys().filter(|s|live(s)).count();
+        crate::portfolio::Point::new(time,equity,self.cash,self.realized,self.fees,self.positions.len(),live_positions)
+    }
     pub fn snapshot(&self, include_fills: bool)->AccountView {
         AccountView { cash:self.cash, available_cash:self.available_cash(), reserved_cash:self.reserved_cash(),
             available_assets:self.positions.keys().map(|s|(s.clone(),self.available_quantity(s))).collect(),

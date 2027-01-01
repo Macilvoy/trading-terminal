@@ -44,6 +44,15 @@ def wait_market(proc):
 
 def check(proc):
     state = wait_market(proc)
+    for _ in range(60):
+        history=api("portfolio?source=demo&range=24h&full=true")
+        if history["saved_at"] is not None:break
+        time.sleep(.1)
+    else:raise AssertionError("Initial equity observation not checkpointed")
+    assert history["source"]=="demo" and history["samples"]>=1
+    initial_sample=history["points"][0]
+    assert Decimal(initial_sample["equity"])==Decimal("10000")
+    assert api("portfolio?source=binance&range=24h")["samples"]==0
     market = state["market"]
     assert len(market["candles"]) == 1000
     gen = market["generation"]
@@ -124,6 +133,16 @@ def check(proc):
     btc_gen=api("select",dict(market["selection"],symbol="BTCUSDT"))["generation"]
     wait_market(proc)
     api("paper/protection",dict(protective,generation=btc_gen,kind="trailing_stop",value="90"))
+    for _ in range(140):
+        history=api("portfolio?source=demo&range=1h")
+        latest=history["latest"]
+        if latest["time"]>initial_sample["time"] and latest["positions"]>=1 and latest["live_positions"]==latest["positions"]:break
+        time.sleep(.1)
+    else:raise AssertionError("Equity history did not observe the marked portfolio")
+    assert Decimal(latest["cash"])<Decimal("10000")
+    assert history["samples"]>=2
+    assert history["period_return_pct"] is not None
+    return initial_sample["time"]
 
 
 
@@ -141,9 +160,12 @@ def main():
             proc = subprocess.Popen([str(binary), "--demo"], env=env)
             try:
                 if not attempt:
-                    check(proc)
+                    initial_time=check(proc)
                 else:
                     state = wait_market(proc)
+                    history=api("portfolio?source=demo&range=30d&full=true")
+                    assert any(p["time"]==initial_time for p in history["points"])
+                    assert api("portfolio?source=binance&range=30d")["samples"]==0
                     assert len(state["account"]["fills"]) == 3
                     assert len(state["account"]["open_orders"]) == 2
                     assert state["account"]["open_orders"][0]["symbol"] == "ETHUSDT"
@@ -165,6 +187,8 @@ def main():
                 proc.terminate()
                 proc.wait(timeout=10)
         assert not (Path(data) / "binance-paper-v1.json").exists()
+        assert not (Path(data) / "binance-equity-v1.json").exists()
+        assert (Path(data) / "demo-equity-v1.json").exists()
     print("Rust loopback integration and demo persistence passed.")
 
 

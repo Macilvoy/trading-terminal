@@ -279,3 +279,40 @@ footer b{color:var(--label);margin-left:4px}
 .cancel-order{padding:5px 8px}
 
 .order-peak{display:block;font-size:11px;color:var(--muted)}
+
+/* Dedicated portfolio workspace: no history polling or drawing on the market page. */
+.performance-page{display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr)}
+.performance-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;padding:18px}
+.performance-metrics>div{display:grid;gap:5px;min-width:0}
+.performance-metrics span{color:var(--muted);font-size:12px}
+.performance-metrics strong{font-size:21px;letter-spacing:-.5px;overflow-wrap:anywhere}
+.performance-metrics .primary-metric strong{font-size:27px}
+.performance-metrics small{color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+.history-metrics{grid-template-columns:repeat(3,minmax(0,1fr));padding-bottom:9px}
+.performance-note{padding:0 18px 13px;line-height:1.5;overflow-wrap:anywhere}
+.performance-history .performance-note{padding-top:10px}
+.performance-heading{flex-wrap:wrap;gap:8px}
+.performance-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.performance-tools .segmented{width:auto;gap:3px}
+.performance-tools .tool{white-space:nowrap}
+.performance-chart{position:relative;height:clamp(225px,36vh,460px);min-width:0}
+#performanceCanvas{cursor:crosshair}
+.performance-legend{flex-wrap:wrap;gap:5px}
+.performance-holdings .table-wrap{max-height:460px}
+.allocation-bar{display:flex;height:10px;margin:16px 18px 8px;border-radius:6px;overflow:hidden;background:var(--hair)}
+.allocation-bar>i{height:100%;display:block;flex:none;min-width:0}
+.allocation-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px}
+@media(max-width:900px){
+  .performance-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .history-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:600px){
+  .performance-metrics{padding:14px;gap:12px}
+  .performance-metrics strong{font-size:17px}
+  .performance-metrics .primary-metric strong{font-size:22px}
+  .history-metrics span{font-size:11px}
+  .history-metrics strong{font-size:16px}
+  .performance-tools .tool{padding:7px 9px}
+  .performance-note{padding-inline:14px}
+  .performance-chart{height:260px}
+}
