@@ -92,7 +92,9 @@ async function poll(){
     const cursor=online&&m?.history_revision!=null?'?generation='+m.generation+'&revision='+m.history_revision+'&fill='+state.fill_id:'';
     const data=await api('/api/state'+cursor);
     if(version===pollVersion&&!busySelection&&data.market.generation>=targetGeneration){
+      const previousSource=selected.source;
       state=mergeSnapshot(state,data);online=true;notice();selected=data.market.selection;targetGeneration=0;
+      if(previousSource!==selected.source)resetPerformance();
       if(lastGeneration!==data.market.generation){
         lastGeneration=data.market.generation;resetSize(true);cachedFills=null;set('autoError','');offset=0;pointer=null;report=null;optimized=null;levels=[];exitReplay();drawResearch();
         status('orderStatus',data.fresh?'Paper orders use current visible depth.':'Awaiting fresh market data');status('researchStatus','Configure and run a research replay.');
@@ -364,7 +366,7 @@ async function loadPerformance(force=false){
 }
 function timeUtc(t){return new Date(t).toISOString().slice(0,19).replace('T',' ')+' UTC';}
 function renderPerformanceHistory(){
-  const d=performanceData;
+  const d=performanceData?.source===selected.source&&performanceData.range===performanceRange?performanceData:null;
   set('performanceReturn',d?.period_return_pct!=null?signedNumber(Number(d.period_return_pct),'%'):'—');
   $('performanceReturn').classList.toggle('positive',Number(d?.period_return_pct)>0);
   $('performanceReturn').classList.toggle('negative',Number(d?.period_return_pct)<0);
@@ -693,7 +695,7 @@ function draw(){
 }
 function drawPerformance(){
   if(page!=='performance')return;
-  const s=canvasContext($('performanceCanvas')),data=performanceData?.points||[];
+  const s=canvasContext($('performanceCanvas')),data=performanceData?.source===selected.source&&performanceData.range===performanceRange?performanceData.points:[];
   if(!s||!data.length)return;
   const{ctx,w,h}=s,left=14,right=w-83,top=18,bottom=h-29;
   if(right<=left||bottom<=top)return;

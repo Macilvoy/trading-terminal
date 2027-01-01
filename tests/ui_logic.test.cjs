@@ -283,3 +283,18 @@ test('history requests are range and source fenced; empty history is not invente
  await pending;
  assert.equal(run('performanceData'),null);assert.equal(e.performanceSamples.textContent,'—');
 });
+
+test('a shared-engine source change immediately invalidates portfolio history',async()=>{
+ const {elements:e,run,context,queues}=setup();
+ const t=1700000000000;
+ context.history={source:'binance',range:'24h',points:[{time:t,equity:'10000',positions:0,live_positions:0}],samples:1,complete_samples:1};
+ run("page='performance';performanceData=history;renderPerformanceHistory()");
+ assert.equal(e.performanceSamples.textContent,'1 / 1');
+ const next=fixture();next.market.generation=2;next.market.selection.source='demo';
+ queues.push({body:next},{body:{source:'demo',range:'24h',points:[],samples:0,complete_samples:0}});
+ await run('poll()');
+ await new Promise(r=>setImmediate(r));
+ assert.equal(e.performanceAccount.textContent,'DEMO ACCOUNT');
+ assert.equal(e.performanceSamples.textContent,'0 / 0');
+ assert.equal(e.performanceEmpty.hidden,false);
+});

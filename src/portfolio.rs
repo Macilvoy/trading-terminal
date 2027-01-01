@@ -103,7 +103,10 @@ impl History {
             if peak>Decimal::ZERO {drawdown=drawdown.max((peak-p.equity)/peak*Decimal::from(100));}
         }
         let period_return_pct=match (first,last) {
-            (Some(a),Some(b)) if complete>=2&&a.equity>Decimal::ZERO=>Some(((b.equity-a.equity)/a.equity*Decimal::from(100)).round_dp(6)),
+            (Some(a),Some(b)) if complete>=2&&a.equity>Decimal::ZERO=>b.equity.checked_sub(a.equity)
+                .and_then(|v|v.checked_div(a.equity))
+                .and_then(|v|v.checked_mul(Decimal::from(100)))
+                .map(|v|v.round_dp(6)),
             _=>None
         };
         let mut points=Vec::new();
@@ -261,6 +264,15 @@ mod tests{
         assert!(!v.points[1].gap_before);
         let only=h.view(Source::Demo,Range::Hour,t+90_000+3_600_000,false);
         assert_eq!(only.samples,1);assert!(only.period_return_pct.is_none()&&only.max_drawdown_pct.is_none());
+    }
+    #[test]
+    fn extreme_retained_values_do_not_panic_or_invent_a_return(){
+        let t=100_000;
+        let mut h=History::default();
+        let mut tiny=p(t,1,true);tiny.equity=Decimal::new(1,28);tiny.cash=Decimal::ZERO;
+        let mut huge=p(t+SAMPLE_MS,1,true);huge.equity=Decimal::MAX;
+        h.record(tiny,false);h.record(huge,false);
+        assert!(h.view(Source::Demo,Range::Hour,t+SAMPLE_MS,false).period_return_pct.is_none());
     }
     #[test]
     fn compaction_is_bounded_and_chart_view_preserves_breaks(){
