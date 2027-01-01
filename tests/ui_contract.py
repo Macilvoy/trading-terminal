@@ -128,6 +128,7 @@ def main():
             page.locator("#orderType").select_option("limit")
             assert page.locator("#submitOrder").is_disabled()
             page.locator("#limitPrice").fill("90000")
+            assert page.locator("#limitPrice").evaluate("x=>x.checkValidity()")
             assert page.locator("#submitOrder").is_enabled()
             for width,height in [(1366,768),(1280,720),(390,844)]:
                 page.set_viewport_size({"width":width,"height":height})

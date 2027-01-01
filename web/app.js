@@ -162,7 +162,7 @@ function renderPortfolio(a){
   const orders=a.open_orders||[];
   set('orderCount',orders.length);
   const markup=table(['Market','Side','Limit price','Filled / total','Status',''],orders.map(o=>{
-    const active=o.symbol===selected.symbol&&state.fresh&&online;
+    const active=o.symbol===selected.symbol&&state.fresh&&online&&!!state.market.instrument?.limit&&!state.paper_error;
     const filled=Number(o.quantity)-Number(o.remaining);
     return [esc(o.symbol),esc(o.side.toUpperCase()),raw(o.price,8),raw(filled,8)+' / '+raw(o.quantity,8),
       '<span class="'+(active?'positive':'')+'">'+(active?'Working':'Paused')+'</span>',
@@ -203,7 +203,8 @@ function render(){
 function estimate(){
   const meta=state?.market.instrument;
   const rules=orderType==='limit'?meta?.limit:meta;
-  $('limitPrice').step=meta?.limit?.price_tick&&Number(meta.limit.price_tick)>0?String(meta.limit.price_tick):'any';
+  const tick=meta?.limit?.price_tick&&Number(meta.limit.price_tick)>0?String(meta.limit.price_tick):'any';
+  $('limitPrice').step=tick;$('limitPrice').min=tick==='any'?'0.00000001':tick;
   set('quantityStep',rules?String(rules.quantity_step):'—');
   const cap=Math.min(Number(state?.max_order_notional??2500),Number(rules?.max_notional??Infinity));
   set('orderLimit',(rules?raw(rules.min_notional,8)+'–':'')+raw(cap,8)+' USDT');
